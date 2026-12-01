@@ -45,6 +45,7 @@ DEFAULT_EXAMPLE_PORTFOLIO: dict[str, Any] = {
         "alert_cooldown_days": 7,
         "re_alert_additional_drop_percent": 5.0,
         "wash_sale_reminder_days": 1,
+        "aggregate_lots": True,
     },
     "accounts": {
         "taxable": {"type": "taxable"},
@@ -113,6 +114,10 @@ def _parse_non_negative_int(value: Any, field_name: str) -> int:
     if value < 0:
         raise ConfigError(f"{field_name} must be >= 0, got {value}")
     return value
+
+
+def _raise_bool_error(field_name: str) -> bool:
+    raise ConfigError(f"{field_name} must be a boolean")
 
 
 def _write_json_atomic(path: Path, payload: dict[str, Any]) -> None:
@@ -206,6 +211,9 @@ def load_portfolio(path: Path) -> PortfolioConfig:
             raw_thresholds.get("wash_sale_reminder_days", 1),
             "thresholds.wash_sale_reminder_days",
         ),
+        aggregate_lots=raw_thresholds.get("aggregate_lots", True)
+        if isinstance(raw_thresholds.get("aggregate_lots", True), bool)
+        else _raise_bool_error("thresholds.aggregate_lots"),
     )
 
     raw_accounts = raw.get("accounts", {})
@@ -388,6 +396,7 @@ def save_portfolio(config: PortfolioConfig, path: Path) -> None:
             "alert_cooldown_days": config.thresholds.alert_cooldown_days,
             "re_alert_additional_drop_percent": config.thresholds.re_alert_additional_drop_percent,
             "wash_sale_reminder_days": config.thresholds.wash_sale_reminder_days,
+            "aggregate_lots": config.thresholds.aggregate_lots,
         },
         **(
             {

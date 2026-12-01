@@ -12,7 +12,8 @@
     "threshold_mode": "both",
     "alert_cooldown_days": 7,
     "re_alert_additional_drop_percent": 5.0,
-    "wash_sale_reminder_days": 1
+    "wash_sale_reminder_days": 1,
+    "aggregate_lots": true
   },
   "accounts": {
     "fidelity_taxable": { "type": "taxable" },

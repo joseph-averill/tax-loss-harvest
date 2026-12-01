@@ -12,7 +12,7 @@ from rich.table import Table
 from rich.text import Text
 
 from tlh.importers import SyncReport
-from tlh.models import ActiveWashWindow, HoldingPeriod, LotEvaluation, LotStatus
+from tlh.models import ActiveWashWindow, AggregateEvaluation, HoldingPeriod, LotEvaluation, LotStatus
 
 _STATUS_STYLES: dict[LotStatus, str] = {
     LotStatus.ALERTABLE: "bold green",
@@ -201,6 +201,75 @@ def render_lot_report(
         summary.append("  |  ", style="dim")
         summary.append(f"{hidden_gains} gain {noun} hidden (--all)", style="dim")
     con.print(summary)
+
+
+def _format_lot_ids_preview(agg: AggregateEvaluation, max_show: int = 4) -> str:
+    ids = [lot.id for lot in agg.lots]
+    if len(ids) <= max_show:
+        return ", ".join(ids)
+    return f"{', '.join(ids[:max_show])}, +{len(ids) - max_show} more"
+
+
+def render_aggregate_report(
+    aggregates: list[AggregateEvaluation],
+    console: Console | None = None,
+) -> None:
+    """Render aggregated small-lot losing bundles grouped by (account, ticker)."""
+    if not aggregates:
+        return
+
+    con = console or get_console()
+    table = Table(
+        box=box.SIMPLE,
+        show_header=True,
+        header_style="bold cyan",
+        pad_edge=False,
+    )
+    table.add_column("Account", no_wrap=True)
+    table.add_column("Ticker", style="bold", no_wrap=True)
+    table.add_column("Lots", no_wrap=True)
+    table.add_column("Shares", justify="right", no_wrap=True)
+    table.add_column("Combined Loss", justify="right", no_wrap=True)
+    table.add_column("Status", no_wrap=True)
+    table.add_column("Details", overflow="fold")
+
+    for agg in aggregates:
+        loss_style = "bold red" if agg.status == LotStatus.ALERTABLE else "red"
+        loss_text = Text(f"-${agg.loss_dollars:,.2f} (-{agg.loss_percent:.1f}%)", style=loss_style)
+        status_text = Text(agg.status.value, style=_STATUS_STYLES.get(agg.status, ""))
+
+        if agg.status == LotStatus.ALERTABLE:
+            detail = (
+                f"Buy {agg.recommended_partner} "
+                f"(sell {len(agg.lots)} lots: {_format_lot_ids_preview(agg)}; "
+                f"avoid {agg.ticker} until {agg.quiet_period_end_date})"
+            )
+        elif agg.status == LotStatus.COOLDOWN:
+            detail = f"Partner {agg.recommended_partner}; {agg.reason}"
+        else:
+            detail = f"{agg.reason} ({_format_lot_ids_preview(agg)})"
+
+        table.add_row(
+            agg.account,
+            agg.ticker,
+            str(len(agg.lots)),
+            f"{agg.total_shares:g}",
+            loss_text,
+            status_text,
+            detail,
+        )
+
+    has_actionable = any(agg.status == LotStatus.ALERTABLE for agg in aggregates)
+    border = "green" if has_actionable else "cyan"
+    con.print(
+        Panel(
+            table,
+            title="Aggregated Small-Lot Losing Bundles (Account + Ticker)",
+            title_align="left",
+            border_style=border,
+            box=box.ROUNDED,
+        )
+    )
 
 
 def render_active_wash_windows(

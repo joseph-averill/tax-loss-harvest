@@ -665,3 +665,90 @@ def test_status_hides_below_threshold_gains_by_default_and_shows_with_all(
     assert "lot_01" in all_out
     assert "lot_02" in all_out
     assert "hidden" not in all_out
+
+
+def test_cli_aggregate_bundle_alert_and_multi_lot_harvest(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    config_path = tmp_path / "portfolio.json"
+    state_path = tmp_path / "state.json"
+    assert run_cli(["init", "--config", str(config_path)]) == 0
+
+    # Add 3 small VXUS lots: each -$200 (-8%), below $500 individually, -$600 (-8%) combined!
+    for dt in ("2026-07-01", "2026-08-01", "2026-09-01"):
+        assert (
+            run_cli(
+                [
+                    "add-lot",
+                    "--config",
+                    str(config_path),
+                    "--account",
+                    "taxable",
+                    "--ticker",
+                    "VXUS",
+                    "--group",
+                    "intl_total",
+                    "--date",
+                    dt,
+                    "--shares",
+                    "25",
+                    "--cost-basis",
+                    "100.0",
+                ]
+            )
+            == 0
+        )
+
+    monkeypatch.delenv("TLH_NTFY_TOPIC", raising=False)
+    monkeypatch.setenv("TLH_GOTIFY_URL", "https://gotify.internal")
+    monkeypatch.setenv("TLH_GOTIFY_TOKEN", "secret-token")
+
+    mock_resp = MagicMock()
+    mock_resp.raise_for_status.return_value = None
+    with patch("tlh.notify.requests.post", return_value=mock_resp) as mock_post:
+        assert (
+            run_cli(
+                ["check", "--config", str(config_path), "--state", str(state_path), "--date", "2026-11-30"],
+                price_provider=FakePriceProvider({"VXUS": 92.0}),
+            )
+            == 0
+        )
+        assert mock_post.call_count == 1
+        payload = mock_post.call_args.kwargs["json"]
+        assert "3 lots bundled" in payload["message"]
+        assert "Buy IXUS" in payload["message"]
+        assert "-$600.00" in payload["message"]
+
+    assert "agg:taxable:VXUS" in load_state(state_path).alerts
+
+    # Harvest all 3 bundled lots in a single command
+    assert (
+        run_cli(
+            [
+                "harvest",
+                "lot_01",
+                "lot_02",
+                "lot_03",
+                "--config",
+                str(config_path),
+                "--state",
+                str(state_path),
+                "--date",
+                "2026-11-30",
+                "--replacement",
+                "IXUS",
+                "--replacement-shares",
+                "75",
+                "--replacement-price",
+                "92.0",
+            ]
+        )
+        == 0
+    )
+    cfg = load_portfolio(config_path)
+    assert len(cfg.lots) == 1
+    assert cfg.lots[0].ticker == "IXUS"
+    assert len(cfg.activity_log) == 1
+    assert cfg.activity_log[0].type.value == "loss_sale"
+    assert "agg:taxable:VXUS" not in load_state(state_path).alerts

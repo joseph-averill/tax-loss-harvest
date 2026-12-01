@@ -11,6 +11,7 @@ A lightweight, local-first Python CLI tool (`tlh`) that monitors ETF tax lots (m
 - **Multi-account support:** Separate account names from tax types (`accounts` map supporting multiple `taxable`, `ira`, `roth_ira`, `401k`, `roth_401k`, `hsa`, and `tax_advantaged` accounts) so each account syncs independently via CSV while wash-sale checks span all accounts globally.
 - **Cross-account wash-sale protection & ongoing 30-day warnings:** Blocks harvesting if any identical ticker was purchased or DRIP'd within ±30 calendar days across **any** account via either `lots` or `activity_log`, and continues sending countdown wash-sale warning notifications throughout active 30-day post-harvest windows (configurable via `wash_sale_reminder_days`, default `1` day).
 - **Smart partner selection:** Picks the first safe replacement ETF partner, skipping tickers sold at a loss within the past 30 days, and supports multi-hop partner cycling (e.g., `VXUS → IXUS → VEU / VXUS`).
+- **Small fractional lot aggregation:** Combines small losing lots per `(account, ticker)` (e.g., recurring auto-invest fractional lots) to catch harvest opportunities that cross thresholds together (`thresholds.aggregate_lots: true`), and `tlh harvest` accepts multiple lot IDs in one command.
 - **Noise-free notifications:** Requires both dollar and percentage loss thresholds by default (`threshold_mode: "both"`), enforces alert cooldowns, and re-alerts immediately on deeper drops.
 - **Clean terminal output:** Styled [`rich`](https://github.com/Textualize/rich) tables, color-coded status badges, wash-sale panels, and CSV diffs interactively — automatically falling back to plain text in `cron`/`launchd` logs.
 
@@ -61,7 +62,7 @@ pip install -e ".[dev]"
 | `tlh add-lot --account ... --ticker ... --group ... --date ... --shares ... --cost-basis ...` | Validate and append a tax lot (taxable or non-taxable blocker) |
 | `tlh remove-lot <lot_id>` | Remove a lot by ID from `portfolio.json` (and clear its alert state) |
 | `tlh log-activity --type buy_or_drip\|loss_sale --group ... --ticker ... --account ...` | Log a DRIP, IRA buy, or external loss sale in `activity_log` |
-| `tlh harvest <lot_id> [--shares N] [--replacement TICKER ...]` | Record a loss sale in `activity_log`, update/remove the lot, clear cooldown, and optionally add the replacement lot |
+| `tlh harvest <lot_id...> [--shares N] [--replacement TICKER ...]` | Record a loss sale (one or multiple bundled lots) in `activity_log`, update/remove lots, clear cooldown, and optionally add the replacement lot |
 
 ## Daily Scheduling
 

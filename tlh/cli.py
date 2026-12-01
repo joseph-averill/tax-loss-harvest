@@ -11,11 +11,14 @@ from pathlib import Path
 from tlh.display import (
     get_console,
     render_active_wash_windows,
+    render_aggregate_report,
     render_import_report,
     render_lot_report,
 )
 from tlh.engine import (
+    aggregate_key,
     apply_state_updates,
+    evaluate_aggregates,
     evaluate_portfolio,
     filter_due_wash_sale_warnings,
     get_active_wash_sale_warnings,
@@ -94,7 +97,9 @@ def _cmd_check_or_status(
     prices = price_provider.get_latest_closes(tickers) if tickers else {}
 
     evaluations = evaluate_portfolio(config, prices, state, as_of_date)
+    aggregates = evaluate_aggregates(config, evaluations, state, as_of_date)
     render_lot_report(evaluations, as_of_date, show_all=args.all, console=con)
+    render_aggregate_report(aggregates, console=con)
 
     if is_status_only:
         windows = get_active_wash_windows(config, as_of_date)
@@ -102,15 +107,20 @@ def _cmd_check_or_status(
         return 0
 
     alertable = [ev for ev in evaluations if ev.status == LotStatus.ALERTABLE]
-    active_warnings = get_active_wash_sale_warnings(config, evaluations, as_of_date)
+    alertable_aggregates = [agg for agg in aggregates if agg.status == LotStatus.ALERTABLE]
+    active_warnings = get_active_wash_sale_warnings(
+        config, evaluations, as_of_date, aggregates=aggregates
+    )
     due_warnings = filter_due_wash_sale_warnings(active_warnings, state, config.thresholds, as_of_date)
 
-    reminded_warnings = active_warnings if alertable else due_warnings
-    if alertable or due_warnings:
+    has_harvests = bool(alertable or alertable_aggregates)
+    reminded_warnings = active_warnings if has_harvests else due_warnings
+    if has_harvests or due_warnings:
         title, body = format_alert_message(
             alertable=alertable,
             as_of_date=as_of_date,
             wash_warnings=reminded_warnings,
+            alertable_aggregates=alertable_aggregates,
         )
         providers = dispatch_alerts(
             config=config,
@@ -122,6 +132,8 @@ def _cmd_check_or_status(
             parts: list[str] = []
             if alertable:
                 parts.append(f"{len(alertable)} harvestable lot(s)")
+            if alertable_aggregates:
+                parts.append(f"{len(alertable_aggregates)} aggregated bundle(s)")
             if reminded_warnings:
                 parts.append(f"{len(reminded_warnings)} wash-sale warning(s)")
             con.print(
@@ -137,6 +149,7 @@ def _cmd_check_or_status(
             as_of_date=as_of_date,
             reminded_warnings=reminded_warnings,
             active_warnings=active_warnings,
+            aggregates=aggregates,
         )
         save_state(next_state, state_path)
     else:
@@ -292,53 +305,78 @@ def _cmd_harvest(args: argparse.Namespace) -> int:
     config = load_portfolio(config_path)
     state = load_state(state_path)
 
-    target_idx = next((i for i, lot in enumerate(config.lots) if lot.id == args.lot_id), None)
-    if target_idx is None:
-        raise ConfigError(f"Lot {args.lot_id!r} not found in {config_path}")
+    requested_ids: list[str] = list(dict.fromkeys(args.lot_ids))
+    if len(requested_ids) > 1 and args.shares is not None:
+        raise ConfigError("--shares (partial harvest) can only be used with a single lot_id")
 
-    lot = config.lots[target_idx]
-    if not config.is_taxable_account(lot.account):
-        acct_type = config.get_account_type(lot.account).value
-        raise ConfigError(
-            f"Lot {lot.id!r} is in non-taxable account {lot.account!r} (type={acct_type}) and cannot be harvested"
-        )
+    lot_by_id = {lot.id: lot for lot in config.lots}
+    target_lots: list[TaxLot] = []
+    for lot_id in requested_ids:
+        lot = lot_by_id.get(lot_id)
+        if lot is None:
+            raise ConfigError(f"Lot {lot_id!r} not found in {config_path}")
+        if not config.is_taxable_account(lot.account):
+            acct_type = config.get_account_type(lot.account).value
+            raise ConfigError(
+                f"Lot {lot.id!r} is in non-taxable account {lot.account!r} (type={acct_type}) and cannot be harvested"
+            )
+        target_lots.append(lot)
 
-    sold_shares = lot.shares if args.shares is None else float(args.shares)
-    if sold_shares <= 0 or sold_shares > lot.shares:
-        raise ConfigError(f"--shares must be > 0 and <= {lot.shares:g}")
+    first_lot = target_lots[0]
+    for lot in target_lots[1:]:
+        if lot.account != first_lot.account or lot.ticker != first_lot.ticker:
+            raise ConfigError(
+                "All lots in a single harvest command must belong to the same account and ticker "
+                f"(got {first_lot.account}/{first_lot.ticker} and {lot.account}/{lot.ticker})"
+            )
 
     replacement_ticker = args.replacement.strip().upper() if args.replacement else None
     if replacement_ticker is not None:
-        group = config.groups[lot.group]
+        group = config.groups[first_lot.group]
         if replacement_ticker not in group.identical and replacement_ticker not in group.partners:
             raise ConfigError(
-                f"Replacement ticker {replacement_ticker!r} is not in group {lot.group!r}"
+                f"Replacement ticker {replacement_ticker!r} is not in group {first_lot.group!r}"
             )
 
-    # Update or remove sold lot
-    if abs(sold_shares - lot.shares) < 1e-9:
-        config.lots.pop(target_idx)
-        lot_action = f"Removed lot {lot.id} ({lot.shares:g} {lot.ticker})"
+    # Update or remove sold lot(s)
+    if len(target_lots) == 1:
+        lot = first_lot
+        target_idx = next(i for i, existing in enumerate(config.lots) if existing.id == lot.id)
+        sold_shares = lot.shares if args.shares is None else float(args.shares)
+        if sold_shares <= 0 or sold_shares > lot.shares:
+            raise ConfigError(f"--shares must be > 0 and <= {lot.shares:g}")
+
+        if abs(sold_shares - lot.shares) < 1e-9:
+            config.lots.pop(target_idx)
+            lot_action = f"Removed lot {lot.id} ({lot.shares:g} {lot.ticker})"
+        else:
+            remaining = round(lot.shares - sold_shares, 8)
+            config.lots[target_idx] = TaxLot(
+                id=lot.id,
+                account=lot.account,
+                ticker=lot.ticker,
+                group=lot.group,
+                purchase_date=lot.purchase_date,
+                shares=remaining,
+                cost_basis_per_share=lot.cost_basis_per_share,
+            )
+            lot_action = f"Reduced lot {lot.id} by {sold_shares:g} shares ({remaining:g} remaining)"
     else:
-        remaining = round(lot.shares - sold_shares, 8)
-        config.lots[target_idx] = TaxLot(
-            id=lot.id,
-            account=lot.account,
-            ticker=lot.ticker,
-            group=lot.group,
-            purchase_date=lot.purchase_date,
-            shares=remaining,
-            cost_basis_per_share=lot.cost_basis_per_share,
+        remove_set = set(requested_ids)
+        total_sold = sum(lot.shares for lot in target_lots)
+        config.lots = [lot for lot in config.lots if lot.id not in remove_set]
+        lot_action = (
+            f"Removed {len(target_lots)} lots ({', '.join(requested_ids)}; "
+            f"{total_sold:g} {first_lot.ticker})"
         )
-        lot_action = f"Reduced lot {lot.id} by {sold_shares:g} shares ({remaining:g} remaining)"
 
     # Record loss_sale in activity_log for 30-day wash-sale tracking
     config.activity_log.append(
         ActivityEntry(
             type=ActivityType.LOSS_SALE,
-            group=lot.group,
-            ticker=lot.ticker,
-            account=lot.account,
+            group=first_lot.group,
+            ticker=first_lot.ticker,
+            account=first_lot.account,
             date=sale_date,
             replacement_ticker=replacement_ticker,
         )
@@ -357,9 +395,9 @@ def _cmd_harvest(args: argparse.Namespace) -> int:
         config.lots.append(
             TaxLot(
                 id=rep_id,
-                account=lot.account,
+                account=first_lot.account,
                 ticker=replacement_ticker,
-                group=lot.group,
+                group=first_lot.group,
                 purchase_date=sale_date,
                 shares=float(args.replacement_shares),
                 cost_basis_per_share=float(args.replacement_price),
@@ -369,8 +407,16 @@ def _cmd_harvest(args: argparse.Namespace) -> int:
 
     save_portfolio(config, config_path)
 
-    if lot.id in state.alerts:
-        state.alerts.pop(lot.id, None)
+    state_dirty = False
+    for lot_id in requested_ids:
+        if lot_id in state.alerts:
+            state.alerts.pop(lot_id, None)
+            state_dirty = True
+    agg_k = aggregate_key(first_lot.account, first_lot.ticker)
+    if agg_k in state.alerts:
+        state.alerts.pop(agg_k, None)
+        state_dirty = True
+    if state_dirty:
         save_state(state, state_path)
 
     print(f"Harvest recorded on {sale_date.isoformat()}: {lot_action}.{added_lot_msg}")
@@ -472,8 +518,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_act.add_argument("--replacement", help="Optional replacement ticker (for loss_sale)")
 
     # harvest
-    p_harvest = subparsers.add_parser("harvest", help="Record a completed harvest, update lots, and log 30-day window")
-    p_harvest.add_argument("lot_id", help="ID of the taxable lot harvested")
+    p_harvest = subparsers.add_parser("harvest", help="Record a completed harvest (one or more lots), update lots, and log 30-day window")
+    p_harvest.add_argument("lot_ids", nargs="+", help="One or more taxable lot IDs harvested (same account & ticker)")
     p_harvest.add_argument("--config", help="Path to portfolio.json")
     p_harvest.add_argument("--state", help="Path to state.json")
     p_harvest.add_argument("--date", help="Sale date YYYY-MM-DD (default: today)")

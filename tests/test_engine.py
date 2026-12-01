@@ -7,9 +7,11 @@ from datetime import date
 import pytest
 
 from tlh.engine import (
+    aggregate_key,
     apply_state_updates,
     calculate_pnl,
     classify_holding_period,
+    evaluate_aggregates,
     evaluate_portfolio,
     filter_due_wash_sale_warnings,
     get_active_wash_sale_warnings,
@@ -359,3 +361,86 @@ class TestCooldownAndState:
         # wash_sale_reminder_days == 0 disables standalone reminders
         disabled = Thresholds(wash_sale_reminder_days=0)
         assert filter_due_wash_sale_warnings(active, State(), disabled, date(2026, 11, 2)) == []
+
+
+class TestAggregateSmallLots:
+    def test_small_fractional_lots_aggregate_to_cross_threshold(self) -> None:
+        # 4 fractional VXUS lots bought > 30 days ago; each down ~$150 (-7.5%), below $500 individually
+        lots = [
+            TaxLot("lot_01", "taxable", "VXUS", "intl_total", date(2026, 8, 1), 20.0, 100.0),
+            TaxLot("lot_02", "taxable", "VXUS", "intl_total", date(2026, 8, 15), 20.0, 100.0),
+            TaxLot("lot_03", "taxable", "VXUS", "intl_total", date(2026, 9, 1), 20.0, 100.0),
+            TaxLot("lot_04", "taxable", "VXUS", "intl_total", date(2026, 9, 15), 20.0, 100.0),
+        ]
+        cfg = _base_config(lots)
+        evals = evaluate_portfolio(cfg, {"VXUS": 92.5}, State(), date(2026, 11, 30))
+        assert all(ev.status == LotStatus.BELOW_THRESHOLD for ev in evals)
+
+        aggs = evaluate_aggregates(cfg, evals, State(), date(2026, 11, 30))
+        assert len(aggs) == 1
+        agg = aggs[0]
+        assert agg.status == LotStatus.ALERTABLE
+        assert agg.total_shares == pytest.approx(80.0)
+        assert agg.loss_dollars == pytest.approx(600.0)
+        assert agg.loss_percent == pytest.approx(7.5)
+        assert agg.recommended_partner == "IXUS"
+        assert [lot.id for lot in agg.lots] == ["lot_01", "lot_02", "lot_03", "lot_04"]
+
+    def test_greedy_subset_avoids_dilution_from_tiny_percent_losing_lot(self) -> None:
+        # lot_big: $50,000 basis, -1% (-$500 -> below 5% in 'both' mode)
+        # lot_a..c: 3 small lots, $3,000 each @ -7% (-$210 each = -$630 total @ -7%)
+        lots = [
+            TaxLot("lot_big", "taxable", "VXUS", "intl_total", date(2026, 7, 1), 500.0, 100.0),
+            TaxLot("lot_a", "taxable", "VXUS", "intl_total", date(2026, 8, 1), 30.0, 106.45),
+            TaxLot("lot_b", "taxable", "VXUS", "intl_total", date(2026, 8, 15), 30.0, 106.45),
+            TaxLot("lot_c", "taxable", "VXUS", "intl_total", date(2026, 9, 1), 30.0, 106.45),
+        ]
+        cfg = _base_config(lots)
+        # Price $99.00: lot_big is -1% (-$500); each small lot is ~-7.0% (-$223.50 each = -$670.50 total)
+        evals = evaluate_portfolio(cfg, {"VXUS": 99.0}, State(), date(2026, 11, 30))
+        assert all(ev.status == LotStatus.BELOW_THRESHOLD for ev in evals)
+
+        aggs = evaluate_aggregates(cfg, evals, State(), date(2026, 11, 30))
+        assert len(aggs) == 1
+        agg = aggs[0]
+        assert agg.status == LotStatus.ALERTABLE
+        assert {lot.id for lot in agg.lots} == {"lot_a", "lot_b", "lot_c"}
+        assert agg.loss_dollars > 500.0
+        assert agg.loss_percent >= 5.0
+
+    def test_aggregate_blocked_when_any_identical_lot_bought_within_30_days(self) -> None:
+        lots = [
+            TaxLot("lot_01", "taxable", "VXUS", "intl_total", date(2026, 8, 1), 40.0, 100.0),
+            TaxLot("lot_02", "taxable", "VXUS", "intl_total", date(2026, 11, 15), 40.0, 100.0),
+        ]
+        cfg = _base_config(lots)
+        evals = evaluate_portfolio(cfg, {"VXUS": 90.0}, State(), date(2026, 11, 30))
+        aggs = evaluate_aggregates(cfg, evals, State(), date(2026, 11, 30))
+        assert len(aggs) == 1
+        assert aggs[0].status == LotStatus.WASH_BLOCKED
+        assert aggs[0].safe_on_date == date(2026, 12, 16)
+
+        # Also feeds into wash-sale warnings
+        warnings = get_active_wash_sale_warnings(cfg, evals, date(2026, 11, 30), aggregates=aggs)
+        assert any(w.kind == "wash_blocked_aggregate" for w in warnings)
+
+    def test_aggregate_cooldown_and_disabled_flag(self) -> None:
+        lots = [
+            TaxLot("lot_01", "taxable", "VXUS", "intl_total", date(2026, 8, 1), 40.0, 100.0),
+            TaxLot("lot_02", "taxable", "VXUS", "intl_total", date(2026, 9, 1), 40.0, 100.0),
+        ]
+        cfg = _base_config(lots)
+        evals = evaluate_portfolio(cfg, {"VXUS": 90.0}, State(), date(2026, 11, 30))
+        aggs = evaluate_aggregates(cfg, evals, State(), date(2026, 11, 30))
+        assert aggs[0].status == LotStatus.ALERTABLE
+
+        state = apply_state_updates(State(), evals, date(2026, 11, 30), aggregates=aggs)
+        assert aggregate_key("taxable", "VXUS") in state.alerts
+
+        # Next day -> COOLDOWN
+        aggs_next = evaluate_aggregates(cfg, evals, state, date(2026, 12, 1))
+        assert aggs_next[0].status == LotStatus.COOLDOWN
+
+        # Disabled via thresholds.aggregate_lots=False
+        cfg_off = _base_config(lots, thresholds=Thresholds(aggregate_lots=False))
+        assert evaluate_aggregates(cfg_off, evals, State(), date(2026, 11, 30)) == []

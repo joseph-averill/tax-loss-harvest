@@ -7,7 +7,14 @@ from datetime import date
 
 import requests
 
-from tlh.models import GotifyConfig, HoldingPeriod, LotEvaluation, PortfolioConfig, WashSaleWarning
+from tlh.models import (
+    AggregateEvaluation,
+    GotifyConfig,
+    HoldingPeriod,
+    LotEvaluation,
+    PortfolioConfig,
+    WashSaleWarning,
+)
 
 PLACEHOLDER_NTFY_TOPICS = {"", "replace-with-unguessable-topic"}
 PLACEHOLDER_GOTIFY_TOKENS = {"", "replace-with-gotify-app-token"}
@@ -56,17 +63,21 @@ def format_alert_message(
     alertable: list[LotEvaluation],
     as_of_date: date,
     wash_warnings: list[WashSaleWarning] | None = None,
+    alertable_aggregates: list[AggregateEvaluation] | None = None,
 ) -> tuple[str, str]:
-    """Build a single grouped summary (title, body) for harvestable lots and/or active wash-sale warnings."""
+    """Build a single grouped summary (title, body) for harvestable lots, aggregates, and/or wash-sale warnings."""
     warnings = wash_warnings or []
+    aggregates = alertable_aggregates or []
     lines: list[str] = []
 
-    if alertable:
-        total_loss = sum(ev.loss_dollars for ev in alertable)
-        count = len(alertable)
-        noun = "lot" if count == 1 else "lots"
+    if alertable or aggregates:
+        total_loss = sum(ev.loss_dollars for ev in alertable) + sum(agg.loss_dollars for agg in aggregates)
+        item_count = len(alertable) + len(aggregates)
+        noun = "opportunity" if item_count == 1 else "opportunities"
+        if alertable and not aggregates:
+            noun = "lot" if item_count == 1 else "lots"
         suffix = f" + {len(warnings)} wash-sale warning(s)" if warnings else ""
-        title = f"TLH Alert ({as_of_date.isoformat()}): {count} {noun} ready (-${total_loss:,.2f}){suffix}"
+        title = f"TLH Alert ({as_of_date.isoformat()}): {item_count} {noun} ready (-${total_loss:,.2f}){suffix}"
 
         for ev in alertable:
             term = "LT" if ev.holding_period == HoldingPeriod.LONG_TERM else "ST"
@@ -82,6 +93,23 @@ def format_alert_message(
             )
             lines.append(f"  Swap: Sell {ev.lot.ticker} -> Buy {ev.recommended_partner}")
             lines.append(f"  Avoid buying {ev.lot.ticker}/identicals until: {quiet_str}")
+
+        for agg in aggregates:
+            quiet_str = (
+                agg.quiet_period_end_date.isoformat()
+                if agg.quiet_period_end_date is not None
+                else "31 days"
+            )
+            lot_ids = ", ".join(lot.id for lot in agg.lots[:5])
+            if len(agg.lots) > 5:
+                lot_ids += f", +{len(agg.lots) - 5} more"
+            lines.append(
+                f"- {agg.ticker} ({agg.account}, {len(agg.lots)} lots bundled: {lot_ids} | "
+                f"{agg.total_shares:g} sh @ ${agg.current_price:,.2f}): "
+                f"-${agg.loss_dollars:,.2f} (-{agg.loss_percent:.1f}%)"
+            )
+            lines.append(f"  Swap: Sell {len(agg.lots)} losing lots of {agg.ticker} -> Buy {agg.recommended_partner}")
+            lines.append(f"  Avoid buying {agg.ticker}/identicals until: {quiet_str}")
     else:
         w_count = len(warnings)
         noun = "warning" if w_count == 1 else "warnings"

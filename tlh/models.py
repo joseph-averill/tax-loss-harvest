@@ -58,6 +58,7 @@ class Thresholds:
     alert_cooldown_days: int = 7
     re_alert_additional_drop_percent: float = 5.0
     wash_sale_reminder_days: int = 1
+    aggregate_lots: bool = True
 
 
 @dataclass(frozen=True)
@@ -169,6 +170,29 @@ class LotEvaluation:
     loss_dollars: float = 0.0
     loss_percent: float = 0.0
     holding_period: HoldingPeriod | None = None
+    recommended_partner: str | None = None
+    reason: str = ""
+    safe_on_date: date | None = None
+    cooldown_until_date: date | None = None
+    quiet_period_end_date: date | None = None
+
+
+@dataclass(frozen=True)
+class AggregateEvaluation:
+    """Combined evaluation of multiple small losing lots for the same (account, ticker)."""
+
+    key: str  # e.g. "agg:vanguard_brokerage:VXUS"
+    account: str
+    ticker: str
+    group: str
+    lots: tuple[TaxLot, ...]
+    status: LotStatus
+    current_price: float
+    total_shares: float
+    total_cost_basis: float
+    total_market_value: float
+    loss_dollars: float
+    loss_percent: float
     recommended_partner: str | None = None
     reason: str = ""
     safe_on_date: date | None = None

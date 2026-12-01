@@ -8,6 +8,7 @@ from tlh.models import (
     ActiveWashWindow,
     ActivityEntry,
     ActivityType,
+    AggregateEvaluation,
     AlertRecord,
     HoldingPeriod,
     LotEvaluation,
@@ -359,17 +360,279 @@ def evaluate_portfolio(
     ]
 
 
+def aggregate_key(account: str, ticker: str) -> str:
+    """Stable state key for an aggregated (account, ticker) lot bundle."""
+    return f"agg:{account.strip()}:{ticker.strip().upper()}"
+
+
+def _select_aggregate_subset(
+    losing_evals: list[LotEvaluation],
+    thresholds: Thresholds,
+) -> tuple[list[LotEvaluation], float, float, float, float, float]:
+    """Choose the best subset of small losing lots for aggregation.
+
+    Tries all losing lots first; if `threshold_mode == BOTH` and tiny-% losing lots
+    dilute the combined percentage below `min_loss_percent`, tries the largest prefix
+    sorted by descending `loss_percent` whose combined loss % meets `min_loss_percent`.
+    """
+
+    def _summarize(items: list[LotEvaluation]) -> tuple[float, float, float, float, float]:
+        shares = sum(ev.lot.shares for ev in items)
+        basis = sum(ev.lot.cost_basis_total for ev in items)
+        mv = sum(ev.market_value or 0.0 for ev in items)
+        loss_d = sum(ev.loss_dollars for ev in items)
+        loss_p = (loss_d / basis) * 100.0 if basis > 0 else 0.0
+        return shares, basis, mv, loss_d, loss_p
+
+    all_stats = _summarize(losing_evals)
+    if meets_loss_threshold(all_stats[3], all_stats[4], thresholds):
+        return losing_evals, *all_stats
+
+    if thresholds.threshold_mode == ThresholdMode.BOTH:
+        ordered = sorted(losing_evals, key=lambda ev: ev.loss_percent, reverse=True)
+        best_prefix: list[LotEvaluation] = []
+        best_stats: tuple[float, float, float, float, float] | None = None
+        for idx in range(2, len(ordered) + 1):
+            prefix = ordered[:idx]
+            stats = _summarize(prefix)
+            if meets_loss_threshold(stats[3], stats[4], thresholds):
+                best_prefix = prefix
+                best_stats = stats
+        if best_prefix and best_stats is not None:
+            return best_prefix, *best_stats
+
+    return losing_evals, *all_stats
+
+
+def _check_aggregate_wash_sale(
+    identical_tickers: set[str],
+    all_lots: list[TaxLot],
+    activity_log: list[ActivityEntry],
+    as_of_date: date,
+) -> tuple[bool, date | None, str]:
+    """Conservative wash-sale check for multi-lot aggregate harvests.
+
+    Blocks if ANY lot (across any account, including lots in the bundle) or any
+    `buy_or_drip` entry for an identical ticker occurred within ±30 calendar days,
+    preventing Form 1099-B wash-sale adjustments between bundled lots.
+    """
+    blockers: list[tuple[date, str]] = []
+
+    for lot in all_lots:
+        if lot.ticker.upper() not in identical_tickers:
+            continue
+        if abs((as_of_date - lot.purchase_date).days) <= WASH_SALE_DAYS:
+            blockers.append(
+                (
+                    lot.purchase_date,
+                    f"lot {lot.id} ({lot.ticker}, {lot.account}) bought {lot.purchase_date.isoformat()}",
+                )
+            )
+
+    for entry in activity_log:
+        if entry.type != ActivityType.BUY_OR_DRIP:
+            continue
+        if entry.ticker.upper() not in identical_tickers:
+            continue
+        if abs((as_of_date - entry.date).days) <= WASH_SALE_DAYS:
+            blockers.append(
+                (
+                    entry.date,
+                    f"buy/DRIP of {entry.ticker} ({entry.account}) on {entry.date.isoformat()}",
+                )
+            )
+
+    if not blockers:
+        return False, None, ""
+
+    latest_date, latest_desc = max(blockers, key=lambda item: item[0])
+    safe_on = latest_date + timedelta(days=WASH_SALE_DAYS + 1)
+    return True, safe_on, f"Blocked by {latest_desc}; safe on {safe_on.isoformat()}"
+
+
+def evaluate_aggregates(
+    config: PortfolioConfig,
+    evaluations: list[LotEvaluation],
+    state: State,
+    as_of_date: date,
+) -> list[AggregateEvaluation]:
+    """Aggregate small `BELOW_THRESHOLD` losing lots per (account, ticker).
+
+    Only considers taxable lots that are at an unrealized loss (`loss_dollars > 0`)
+    and did not already individually cross thresholds, preventing double-counting.
+    Returns an `AggregateEvaluation` for every (account, ticker) with 2+ such lots
+    whose combined loss meets configured thresholds (or that is below threshold if
+    tracking state recovery).
+    """
+    if not config.thresholds.aggregate_lots:
+        return []
+
+    grouped: dict[tuple[str, str], list[LotEvaluation]] = {}
+    for ev in evaluations:
+        if not config.is_taxable_account(ev.lot.account):
+            continue
+        if ev.status != LotStatus.BELOW_THRESHOLD:
+            continue
+        if ev.current_price is None or ev.loss_dollars <= 0.0:
+            continue
+        key_tuple = (ev.lot.account, ev.lot.ticker.upper())
+        grouped.setdefault(key_tuple, []).append(ev)
+
+    results: list[AggregateEvaluation] = []
+    for (account, ticker), losing_evals in sorted(grouped.items()):
+        if len(losing_evals) < 2:
+            continue
+
+        selected, total_shares, total_basis, total_mv, loss_dollars, loss_percent = (
+            _select_aggregate_subset(losing_evals, config.thresholds)
+        )
+        first_lot = selected[0].lot
+        current_price = selected[0].current_price
+        assert current_price is not None
+        agg_key = aggregate_key(account, ticker)
+        lots_tuple = tuple(ev.lot for ev in selected)
+
+        if not meets_loss_threshold(loss_dollars, loss_percent, config.thresholds):
+            results.append(
+                AggregateEvaluation(
+                    key=agg_key,
+                    account=account,
+                    ticker=ticker,
+                    group=first_lot.group,
+                    lots=lots_tuple,
+                    status=LotStatus.BELOW_THRESHOLD,
+                    current_price=current_price,
+                    total_shares=total_shares,
+                    total_cost_basis=total_basis,
+                    total_market_value=total_mv,
+                    loss_dollars=loss_dollars,
+                    loss_percent=loss_percent,
+                    reason="Combined losing lots below configured threshold",
+                )
+            )
+            continue
+
+        group = config.groups[first_lot.group]
+        identical_tickers, candidate_partners = resolve_identical_and_partners(ticker, group)
+
+        is_blocked, safe_on, block_reason = _check_aggregate_wash_sale(
+            identical_tickers=identical_tickers,
+            all_lots=config.lots,
+            activity_log=config.activity_log,
+            as_of_date=as_of_date,
+        )
+        if is_blocked:
+            results.append(
+                AggregateEvaluation(
+                    key=agg_key,
+                    account=account,
+                    ticker=ticker,
+                    group=first_lot.group,
+                    lots=lots_tuple,
+                    status=LotStatus.WASH_BLOCKED,
+                    current_price=current_price,
+                    total_shares=total_shares,
+                    total_cost_basis=total_basis,
+                    total_market_value=total_mv,
+                    loss_dollars=loss_dollars,
+                    loss_percent=loss_percent,
+                    reason=block_reason,
+                    safe_on_date=safe_on,
+                )
+            )
+            continue
+
+        partner, partner_safe_on, partner_reason = select_safe_partner(
+            candidate_partners=candidate_partners,
+            group=group,
+            activity_log=config.activity_log,
+            as_of_date=as_of_date,
+        )
+        if partner is None:
+            results.append(
+                AggregateEvaluation(
+                    key=agg_key,
+                    account=account,
+                    ticker=ticker,
+                    group=first_lot.group,
+                    lots=lots_tuple,
+                    status=LotStatus.WASH_BLOCKED,
+                    current_price=current_price,
+                    total_shares=total_shares,
+                    total_cost_basis=total_basis,
+                    total_market_value=total_mv,
+                    loss_dollars=loss_dollars,
+                    loss_percent=loss_percent,
+                    reason=partner_reason,
+                    safe_on_date=partner_safe_on,
+                )
+            )
+            continue
+
+        should_alert, cooldown_until, cooldown_reason = check_cooldown(
+            lot_id=agg_key,
+            loss_percent=loss_percent,
+            state=state,
+            thresholds=config.thresholds,
+            as_of_date=as_of_date,
+        )
+        if not should_alert:
+            results.append(
+                AggregateEvaluation(
+                    key=agg_key,
+                    account=account,
+                    ticker=ticker,
+                    group=first_lot.group,
+                    lots=lots_tuple,
+                    status=LotStatus.COOLDOWN,
+                    current_price=current_price,
+                    total_shares=total_shares,
+                    total_cost_basis=total_basis,
+                    total_market_value=total_mv,
+                    loss_dollars=loss_dollars,
+                    loss_percent=loss_percent,
+                    recommended_partner=partner,
+                    reason=cooldown_reason,
+                    cooldown_until_date=cooldown_until,
+                )
+            )
+            continue
+
+        results.append(
+            AggregateEvaluation(
+                key=agg_key,
+                account=account,
+                ticker=ticker,
+                group=first_lot.group,
+                lots=lots_tuple,
+                status=LotStatus.ALERTABLE,
+                current_price=current_price,
+                total_shares=total_shares,
+                total_cost_basis=total_basis,
+                total_market_value=total_mv,
+                loss_dollars=loss_dollars,
+                loss_percent=loss_percent,
+                recommended_partner=partner,
+                reason=cooldown_reason,
+                quiet_period_end_date=as_of_date + timedelta(days=WASH_SALE_DAYS + 1),
+            )
+        )
+
+    return results
+
+
 def get_active_wash_sale_warnings(
     config: PortfolioConfig,
     evaluations: list[LotEvaluation],
     as_of_date: date,
+    aggregates: list[AggregateEvaluation] | None = None,
 ) -> list[WashSaleWarning]:
     """Return active 30-day wash-sale warnings that notifications should keep surfacing.
 
     Includes:
     1. Post-harvest `loss_sale` windows (0..30 days after a loss sale) warning not to
        repurchase the sold ticker or any substantially identical security in any account.
-    2. Threshold-meeting taxable lots currently `WASH_BLOCKED` by an active 30-day window.
+    2. Threshold-meeting taxable lots (or aggregated lot bundles) currently `WASH_BLOCKED`.
     """
     warnings: list[WashSaleWarning] = []
     seen_keys: set[str] = set()
@@ -448,6 +711,42 @@ def get_active_wash_sale_warnings(
             )
         )
 
+    for agg in aggregates or []:
+        if agg.status != LotStatus.WASH_BLOCKED or agg.safe_on_date is None:
+            continue
+        days_remaining = (agg.safe_on_date - as_of_date).days
+        if days_remaining <= 0:
+            continue
+        group = config.groups.get(agg.group)
+        identicals = (
+            tuple(sorted(resolve_identical_set(agg.ticker, group)))
+            if group is not None
+            else (agg.ticker.upper(),)
+        )
+        key = f"wash_blocked:{agg.key}:{agg.safe_on_date.isoformat()}"
+        if key in seen_keys:
+            continue
+        seen_keys.add(key)
+
+        day_noun = "day" if days_remaining == 1 else "days"
+        warnings.append(
+            WashSaleWarning(
+                key=key,
+                kind="wash_blocked_aggregate",
+                ticker=agg.ticker.upper(),
+                identical_tickers=identicals,
+                account=agg.account,
+                event_date=as_of_date,
+                safe_on_date=agg.safe_on_date,
+                days_remaining=days_remaining,
+                message=(
+                    f"{agg.ticker} ({agg.account}, {len(agg.lots)} lots combined) down "
+                    f"-${agg.loss_dollars:,.2f} (-{agg.loss_percent:.1f}%) "
+                    f"but WASH-BLOCKED for {days_remaining} more {day_noun}: {agg.reason}"
+                ),
+            )
+        )
+
     warnings.sort(key=lambda w: (w.safe_on_date, w.kind, w.ticker))
     return warnings
 
@@ -477,8 +776,9 @@ def apply_state_updates(
     as_of_date: date,
     reminded_warnings: list[WashSaleWarning] | None = None,
     active_warnings: list[WashSaleWarning] | None = None,
+    aggregates: list[AggregateEvaluation] | None = None,
 ) -> State:
-    """Return updated State reflecting sent alerts, recovered lots, and wash-sale reminders."""
+    """Return updated State reflecting sent alerts, recovered lots, aggregates, and wash-sale reminders."""
     next_alerts = dict(state.alerts)
     for ev in evaluations:
         if ev.status == LotStatus.ALERTABLE and ev.current_price is not None:
@@ -490,6 +790,23 @@ def apply_state_updates(
         elif ev.status == LotStatus.BELOW_THRESHOLD:
             # Recovery reset: allow immediate alert if the lot later drops again.
             next_alerts.pop(ev.lot.id, None)
+
+    if aggregates is not None:
+        current_agg_keys = {agg.key for agg in aggregates}
+        # Remove stale aggregate alert keys that no longer have 2+ losing lots
+        for existing_key in list(next_alerts):
+            if existing_key.startswith("agg:") and existing_key not in current_agg_keys:
+                next_alerts.pop(existing_key, None)
+
+        for agg in aggregates:
+            if agg.status == LotStatus.ALERTABLE:
+                next_alerts[agg.key] = AlertRecord(
+                    last_alert_date=as_of_date,
+                    last_alert_loss_percent=round(agg.loss_percent, 4),
+                    last_alert_price=round(agg.current_price, 4),
+                )
+            elif agg.status == LotStatus.BELOW_THRESHOLD:
+                next_alerts.pop(agg.key, None)
 
     if active_warnings is not None:
         active_keys = {w.key for w in active_warnings}
