@@ -1000,3 +1000,73 @@ def test_harvest_does_not_reuse_removed_lot_id_and_import_csv_prunes_state(
         == 0
     )
     assert "lot_02" not in load_state(state_path).alerts
+
+
+def test_activity_log_rejects_ticker_outside_configured_group(tmp_path: Path) -> None:
+    bad_act_path = tmp_path / "bad_act.json"
+    bad_act_path.write_text(
+        json.dumps(
+            {
+                "ntfy_topic": "abc",
+                "groups": {"intl_total": {"identical": ["VXUS"], "partners": ["IXUS"]}},
+                "activity_log": [
+                    {
+                        "type": "buy_or_drip",
+                        "group": "intl_total",
+                        "ticker": "VXSU",
+                        "account": "ira",
+                        "date": "2026-11-20",
+                    }
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    with pytest.raises(ConfigError, match="not listed in groups.intl_total"):
+        load_portfolio(bad_act_path)
+
+    bad_rep_path = tmp_path / "bad_rep.json"
+    bad_rep_path.write_text(
+        json.dumps(
+            {
+                "ntfy_topic": "abc",
+                "groups": {"intl_total": {"identical": ["VXUS"], "partners": ["IXUS"]}},
+                "activity_log": [
+                    {
+                        "type": "loss_sale",
+                        "group": "intl_total",
+                        "ticker": "VXUS",
+                        "replacement_ticker": "VTI",
+                        "account": "taxable",
+                        "date": "2026-11-20",
+                    }
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    with pytest.raises(ConfigError, match="replacement_ticker"):
+        load_portfolio(bad_rep_path)
+
+    config_path = tmp_path / "portfolio.json"
+    assert run_cli(["init", "--config", str(config_path)]) == 0
+    assert (
+        run_cli(
+            [
+                "log-activity",
+                "--config",
+                str(config_path),
+                "--type",
+                "buy_or_drip",
+                "--group",
+                "intl_total",
+                "--ticker",
+                "VTI",
+                "--account",
+                "ira",
+                "--date",
+                "2026-11-20",
+            ]
+        )
+        == 1
+    )

@@ -343,6 +343,12 @@ def load_portfolio(path: Path) -> PortfolioConfig:
         if not isinstance(ticker, str) or not ticker.strip():
             raise ConfigError(f"activity_log[{idx}].ticker must be a non-empty string")
         ticker = ticker.strip().upper()
+        group_obj = groups[group_name]
+        if ticker not in group_obj.identical and ticker not in group_obj.partners:
+            raise ConfigError(
+                f"activity_log[{idx}].ticker {ticker!r} is not listed in groups.{group_name} "
+                f"(identical or partners)"
+            )
 
         account = item.get("account")
         if not isinstance(account, str) or not account.strip():
@@ -360,6 +366,11 @@ def load_portfolio(path: Path) -> PortfolioConfig:
             if not isinstance(replacement_raw, str) or not replacement_raw.strip():
                 raise ConfigError(f"activity_log[{idx}].replacement_ticker must be a non-empty string")
             replacement_ticker = replacement_raw.strip().upper()
+            if replacement_ticker not in group_obj.identical and replacement_ticker not in group_obj.partners:
+                raise ConfigError(
+                    f"activity_log[{idx}].replacement_ticker {replacement_ticker!r} is not listed in "
+                    f"groups.{group_name} (identical or partners)"
+                )
 
         activity_log.append(
             ActivityEntry(

@@ -287,14 +287,30 @@ def _cmd_log_activity(args: argparse.Namespace) -> int:
     if group_name not in config.groups:
         raise ConfigError(f"Group {group_name!r} not found in portfolio.json")
 
+    group = config.groups[group_name]
+    ticker = args.ticker.strip().upper()
+    if ticker not in group.identical and ticker not in group.partners:
+        raise ConfigError(
+            f"Ticker {ticker!r} is not in group {group_name!r} "
+            f"(identical={list(group.identical)}, partners={list(group.partners)})"
+        )
+
+    replacement_ticker = args.replacement.strip().upper() if args.replacement else None
+    if replacement_ticker is not None and (
+        replacement_ticker not in group.identical and replacement_ticker not in group.partners
+    ):
+        raise ConfigError(
+            f"Replacement ticker {replacement_ticker!r} is not in group {group_name!r}"
+        )
+
     act_type = ActivityType(args.type)
     entry = ActivityEntry(
         type=act_type,
         group=group_name,
-        ticker=args.ticker.strip().upper(),
+        ticker=ticker,
         account=account,
         date=_parse_cli_date(args.date),
-        replacement_ticker=args.replacement.strip().upper() if args.replacement else None,
+        replacement_ticker=replacement_ticker,
     )
     config.activity_log.append(entry)
     save_portfolio(config, config_path)
