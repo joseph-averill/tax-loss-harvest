@@ -909,3 +909,94 @@ def test_storage_and_cli_reject_non_finite_numbers(tmp_path: Path) -> None:
         )
         == 1
     )
+
+
+def test_harvest_does_not_reuse_removed_lot_id_and_import_csv_prunes_state(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    config_path = tmp_path / "portfolio.json"
+    state_path = tmp_path / "state.json"
+    assert run_cli(["init", "--config", str(config_path)]) == 0
+    assert (
+        run_cli(
+            [
+                "add-lot",
+                "--config",
+                str(config_path),
+                "--account",
+                "taxable",
+                "--ticker",
+                "VXUS",
+                "--group",
+                "intl_total",
+                "--date",
+                "2026-01-01",
+                "--shares",
+                "100",
+                "--cost-basis",
+                "100.0",
+            ]
+        )
+        == 0
+    )
+
+    # Harvest the only lot (lot_01) into IXUS -> replacement lot must get fresh ID lot_02
+    assert (
+        run_cli(
+            [
+                "harvest",
+                "lot_01",
+                "--config",
+                str(config_path),
+                "--state",
+                str(state_path),
+                "--date",
+                "2026-10-01",
+                "--replacement",
+                "IXUS",
+                "--replacement-shares",
+                "100",
+                "--replacement-price",
+                "90.0",
+            ]
+        )
+        == 0
+    )
+    assert [lot.id for lot in load_portfolio(config_path).lots] == ["lot_02"]
+
+    # Alert lot_02 so it is recorded in state.json
+    monkeypatch.setenv("TLH_NTFY_TOPIC", "secret-topic")
+    mock_resp = MagicMock()
+    mock_resp.raise_for_status.return_value = None
+    with patch("tlh.notify.requests.post", return_value=mock_resp):
+        assert (
+            run_cli(
+                ["check", "--config", str(config_path), "--state", str(state_path), "--date", "2026-11-30"],
+                price_provider=FakePriceProvider({"IXUS": 80.0}),
+            )
+            == 0
+        )
+    assert "lot_02" in load_state(state_path).alerts
+
+    # Sync CSV replacing IXUS with VTI removes lot_02 from both portfolio.json and state.json
+    csv_path = tmp_path / "lots.csv"
+    csv_path.write_text(
+        "Symbol,Acquired,Quantity,Cost Basis Per Share\n"
+        "VTI,2025-01-01,50,$300.00\n",
+        encoding="utf-8",
+    )
+    assert (
+        run_cli(
+            [
+                "import-csv",
+                str(csv_path),
+                "--config",
+                str(config_path),
+                "--state",
+                str(state_path),
+            ]
+        )
+        == 0
+    )
+    assert "lot_02" not in load_state(state_path).alerts

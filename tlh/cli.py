@@ -349,6 +349,24 @@ def _cmd_harvest(args: argparse.Namespace) -> int:
                 f"sold ticker {first_lot.ticker!r} and would trigger a wash sale"
             )
 
+    # Validate optional replacement lot arguments before mutating lots
+    add_replacement_lot = args.replacement_shares is not None or args.replacement_price is not None
+    if add_replacement_lot:
+        if not replacement_ticker:
+            raise ConfigError("--replacement is required when --replacement-shares or --replacement-price is provided")
+        if args.replacement_shares is None or args.replacement_price is None:
+            raise ConfigError("Both --replacement-shares and --replacement-price are required to add a replacement lot")
+        if (
+            not math.isfinite(args.replacement_shares)
+            or not math.isfinite(args.replacement_price)
+            or args.replacement_shares <= 0
+            or args.replacement_price <= 0
+        ):
+            raise ConfigError("--replacement-shares and --replacement-price must be finite numbers > 0")
+
+    # Reserve replacement lot ID before removing sold lots so removed IDs are never reused
+    rep_id = generate_next_lot_id(config.lots) if add_replacement_lot else None
+
     # Update or remove sold lot(s)
     if len(target_lots) == 1:
         lot = first_lot
@@ -395,19 +413,8 @@ def _cmd_harvest(args: argparse.Namespace) -> int:
 
     # Optionally add the replacement lot
     added_lot_msg = ""
-    if args.replacement_shares is not None or args.replacement_price is not None:
-        if not replacement_ticker:
-            raise ConfigError("--replacement is required when --replacement-shares or --replacement-price is provided")
-        if args.replacement_shares is None or args.replacement_price is None:
-            raise ConfigError("Both --replacement-shares and --replacement-price are required to add a replacement lot")
-        if (
-            not math.isfinite(args.replacement_shares)
-            or not math.isfinite(args.replacement_price)
-            or args.replacement_shares <= 0
-            or args.replacement_price <= 0
-        ):
-            raise ConfigError("--replacement-shares and --replacement-price must be finite numbers > 0")
-        rep_id = generate_next_lot_id(config.lots)
+    if add_replacement_lot:
+        assert rep_id is not None and replacement_ticker is not None
         config.lots.append(
             TaxLot(
                 id=rep_id,
@@ -442,6 +449,7 @@ def _cmd_harvest(args: argparse.Namespace) -> int:
 def _cmd_import_csv(args: argparse.Namespace) -> int:
     con = get_console()
     config_path = Path(args.config).expanduser() if args.config else get_default_config_path()
+    state_path = Path(args.state).expanduser() if args.state else get_default_state_path()
     csv_path = Path(args.csv_file).expanduser()
 
     config = load_portfolio(config_path)
@@ -475,6 +483,21 @@ def _cmd_import_csv(args: argparse.Namespace) -> int:
 
     config.lots = new_lots
     save_portfolio(config, config_path)
+
+    if report.removed and state_path.exists():
+        state = load_state(state_path)
+        state_dirty = False
+        for removed_lot in report.removed:
+            if removed_lot.id in state.alerts:
+                state.alerts.pop(removed_lot.id, None)
+                state_dirty = True
+            agg_k = aggregate_key(removed_lot.account, removed_lot.ticker)
+            if agg_k in state.alerts:
+                state.alerts.pop(agg_k, None)
+                state_dirty = True
+        if state_dirty:
+            save_state(state, state_path)
+
     con.print(f"[bold green]Saved {len(config.lots)} total lot(s)[/bold green] to {config_path}.")
     return 0
 
@@ -596,6 +619,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_import.add_argument("csv_file", help="Path to downloaded brokerage cost-basis CSV file")
     p_import.add_argument("--config", help="Path to portfolio.json")
+    p_import.add_argument("--state", help="Path to state.json")
     p_import.add_argument(
         "--format",
         default=BrokerFormat.AUTO.value,

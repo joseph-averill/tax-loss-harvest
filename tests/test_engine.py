@@ -444,3 +444,18 @@ class TestAggregateSmallLots:
         # Disabled via thresholds.aggregate_lots=False
         cfg_off = _base_config(lots, thresholds=Thresholds(aggregate_lots=False))
         assert evaluate_aggregates(cfg_off, evals, State(), date(2026, 11, 30)) == []
+
+    def test_apply_state_updates_prunes_orphaned_lot_alerts(self) -> None:
+        lot = TaxLot("lot_02", "taxable", "VXUS", "intl_total", date(2025, 1, 1), 100.0, 100.0)
+        cfg = _base_config([lot])
+        state = State(
+            last_run_date=date(2026, 11, 1),
+            alerts={
+                "lot_01": AlertRecord(date(2026, 11, 1), 10.0, 90.0),
+                "lot_02": AlertRecord(date(2026, 11, 1), 10.0, 90.0),
+            },
+        )
+        evals = evaluate_portfolio(cfg, {"VXUS": 90.0}, state, date(2026, 11, 2))
+        next_state = apply_state_updates(state, evals, date(2026, 11, 2))
+        assert "lot_01" not in next_state.alerts
+        assert "lot_02" in next_state.alerts

@@ -780,6 +780,11 @@ def apply_state_updates(
 ) -> State:
     """Return updated State reflecting sent alerts, recovered lots, aggregates, and wash-sale reminders."""
     next_alerts = dict(state.alerts)
+    current_lot_ids = {ev.lot.id for ev in evaluations}
+    for existing_key in list(next_alerts):
+        if not existing_key.startswith("agg:") and existing_key not in current_lot_ids:
+            next_alerts.pop(existing_key, None)
+
     for ev in evaluations:
         if ev.status == LotStatus.ALERTABLE and ev.current_price is not None:
             next_alerts[ev.lot.id] = AlertRecord(
