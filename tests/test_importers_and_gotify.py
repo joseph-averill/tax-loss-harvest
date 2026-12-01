@@ -325,6 +325,29 @@ class TestBrokerageCsvImporters:
         assert parsed.rows[1].ticker == "ITOT"
         assert parsed.rows[1].cost_basis_per_share == pytest.approx(120.0)
 
+    def test_vanguard_real_costbasisdownload_symbol_cusip_headers(self, tmp_path: Path) -> None:
+        # Synthetic data matching Vanguard's real costbasisdownload CSV header structure
+        csv_path = tmp_path / "costbasisdownload_sample.csv"
+        csv_path.write_text(
+            "Any changes to your lot relief method or transactions will not be reflected for a few business days.\n"
+            "This report is generated for informational purposes only. Refer to your Vanguard tax forms when filing your tax returns.\n"
+            "\"Account\",\"Symbol/CUSIP\",\"Description\",\"Acquired date\",\"Cost basis method\",\"Quantity\",\"Cost per share\",\"Total cost\",\"Market value\",\"Short term gain loss\",\"Long term gain loss\",\"Total gain loss\",\"Covered/Non-covered\",\"Percent gain loss\"\n"
+            "\"99999999\",\"ITOT\",\"ISHARES CORE S&P TOTAL U S STOCK MARKET ETF\",\"04/03/2025\",\"MinTax\",\"10.0000\",\"118.14\",\"1181.40\",\"1300.00\",\" - \",\"118.60\",\"118.60\",\"Covered\",\"10.04%\"\n"
+            "\"99999999\",\"VXUS\",\"Vanguard Total International Stock ETF\",\"11/05/2026\",\"MinTax\",\"15.5000\",\"64.20\",\"995.10\",\"930.00\",\"-65.10\",\" - \",\"-65.10\",\"Covered\",\"-6.54%\"\n",
+            encoding="utf-8",
+        )
+        parsed = parse_brokerage_csv(csv_path, broker_format=BrokerFormat.AUTO)
+        assert parsed.detected_format == BrokerFormat.VANGUARD
+        assert parsed.has_symbol_column is True
+        assert parsed.skipped_rows == 0
+        assert len(parsed.rows) == 2
+        assert parsed.rows[0].ticker == "ITOT"
+        assert parsed.rows[0].shares == pytest.approx(10.0)
+        assert parsed.rows[0].cost_basis_per_share == pytest.approx(118.14)
+        assert parsed.rows[1].ticker == "VXUS"
+        assert parsed.rows[1].shares == pytest.approx(15.5)
+        assert parsed.rows[1].cost_basis_per_share == pytest.approx(64.20)
+
     def test_schwab_single_ticker_lot_details_infers_symbol_and_scopes_to_ticker(
         self,
         tmp_path: Path,

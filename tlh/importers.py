@@ -34,6 +34,9 @@ class SyncScope(StrEnum):
 # Canonical header aliases (normalized lowercase, collapsed whitespace)
 _SYMBOL_HEADERS = {
     "symbol",
+    "symbol/cusip",
+    "symbol / cusip",
+    "cusip/symbol",
     "ticker",
     "ticker symbol",
     "fund",
