@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import csv
+import math
 import re
 from dataclasses import dataclass, field
 from datetime import date, datetime, timedelta
@@ -203,9 +204,12 @@ def _parse_number(raw: str) -> float | None:
     if cleaned.startswith("(") and cleaned.endswith(")"):
         cleaned = "-" + cleaned[1:-1].strip()
     try:
-        return float(cleaned)
+        parsed = float(cleaned)
     except ValueError:
         return None
+    if not math.isfinite(parsed):
+        return None
+    return parsed
 
 
 def _parse_date_value(raw: str) -> date | None:

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import math
 import os
 import re
 import tempfile
@@ -94,6 +95,8 @@ def _parse_positive_float(value: Any, field_name: str) -> float:
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         raise ConfigError(f"{field_name} must be a number, got {type(value).__name__}")
     parsed = float(value)
+    if not math.isfinite(parsed):
+        raise ConfigError(f"{field_name} must be a finite number, got {parsed}")
     if parsed <= 0.0:
         raise ConfigError(f"{field_name} must be > 0, got {parsed}")
     return parsed
@@ -103,6 +106,8 @@ def _parse_non_negative_float(value: Any, field_name: str) -> float:
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         raise ConfigError(f"{field_name} must be a number, got {type(value).__name__}")
     parsed = float(value)
+    if not math.isfinite(parsed):
+        raise ConfigError(f"{field_name} must be a finite number, got {parsed}")
     if parsed < 0.0:
         raise ConfigError(f"{field_name} must be >= 0, got {parsed}")
     return parsed

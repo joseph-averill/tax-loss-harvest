@@ -841,3 +841,71 @@ def test_harvest_rejects_identical_replacement_ticker(tmp_path: Path) -> None:
         )
         == 0
     )
+
+
+def test_storage_and_cli_reject_non_finite_numbers(tmp_path: Path) -> None:
+    nan_path = tmp_path / "nan.json"
+    nan_path.write_text(
+        '{"ntfy_topic":"abc","groups":{"intl_total":{"identical":["VXUS"],"partners":["IXUS"]}},'
+        '"lots":[{"id":"lot_01","account":"taxable","ticker":"VXUS","group":"intl_total",'
+        '"purchase_date":"2026-01-01","shares":NaN,"cost_basis_per_share":50}]}',
+        encoding="utf-8",
+    )
+    with pytest.raises(ConfigError, match="finite"):
+        load_portfolio(nan_path)
+
+    inf_path = tmp_path / "inf.json"
+    inf_path.write_text(
+        '{"ntfy_topic":"abc","groups":{"intl_total":{"identical":["VXUS"],"partners":["IXUS"]}},'
+        '"thresholds":{"min_loss_dollars":Infinity}}',
+        encoding="utf-8",
+    )
+    with pytest.raises(ConfigError, match="finite"):
+        load_portfolio(inf_path)
+
+    config_path = tmp_path / "portfolio.json"
+    assert run_cli(["init", "--config", str(config_path)]) == 0
+    assert (
+        run_cli(
+            [
+                "add-lot",
+                "--config",
+                str(config_path),
+                "--account",
+                "taxable",
+                "--ticker",
+                "VXUS",
+                "--group",
+                "intl_total",
+                "--date",
+                "2026-01-01",
+                "--shares",
+                "nan",
+                "--cost-basis",
+                "60.0",
+            ]
+        )
+        == 1
+    )
+    assert (
+        run_cli(
+            [
+                "add-lot",
+                "--config",
+                str(config_path),
+                "--account",
+                "taxable",
+                "--ticker",
+                "VXUS",
+                "--group",
+                "intl_total",
+                "--date",
+                "2026-01-01",
+                "--shares",
+                "10",
+                "--cost-basis",
+                "inf",
+            ]
+        )
+        == 1
+    )

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import math
 import sys
 from collections.abc import Sequence
 from datetime import date
@@ -228,10 +229,10 @@ def _cmd_add_lot(args: argparse.Namespace) -> int:
             f"(identical={list(group.identical)}, partners={list(group.partners)})"
         )
 
-    if args.shares <= 0:
-        raise ConfigError("--shares must be > 0")
-    if args.cost_basis <= 0:
-        raise ConfigError("--cost-basis must be > 0")
+    if not math.isfinite(args.shares) or args.shares <= 0:
+        raise ConfigError("--shares must be a finite number > 0")
+    if not math.isfinite(args.cost_basis) or args.cost_basis <= 0:
+        raise ConfigError("--cost-basis must be a finite number > 0")
 
     lot_id = args.id.strip() if args.id else generate_next_lot_id(config.lots)
     if any(existing.id == lot_id for existing in config.lots):
@@ -353,8 +354,8 @@ def _cmd_harvest(args: argparse.Namespace) -> int:
         lot = first_lot
         target_idx = next(i for i, existing in enumerate(config.lots) if existing.id == lot.id)
         sold_shares = lot.shares if args.shares is None else float(args.shares)
-        if sold_shares <= 0 or sold_shares > lot.shares:
-            raise ConfigError(f"--shares must be > 0 and <= {lot.shares:g}")
+        if not math.isfinite(sold_shares) or sold_shares <= 0 or sold_shares > lot.shares:
+            raise ConfigError(f"--shares must be a finite number > 0 and <= {lot.shares:g}")
 
         if abs(sold_shares - lot.shares) < 1e-9:
             config.lots.pop(target_idx)
@@ -399,8 +400,13 @@ def _cmd_harvest(args: argparse.Namespace) -> int:
             raise ConfigError("--replacement is required when --replacement-shares or --replacement-price is provided")
         if args.replacement_shares is None or args.replacement_price is None:
             raise ConfigError("Both --replacement-shares and --replacement-price are required to add a replacement lot")
-        if args.replacement_shares <= 0 or args.replacement_price <= 0:
-            raise ConfigError("--replacement-shares and --replacement-price must be > 0")
+        if (
+            not math.isfinite(args.replacement_shares)
+            or not math.isfinite(args.replacement_price)
+            or args.replacement_shares <= 0
+            or args.replacement_price <= 0
+        ):
+            raise ConfigError("--replacement-shares and --replacement-price must be finite numbers > 0")
         rep_id = generate_next_lot_id(config.lots)
         config.lots.append(
             TaxLot(

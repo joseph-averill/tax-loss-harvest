@@ -740,6 +740,19 @@ class TestActivityHistoryImporters:
             ("VTI", "2026-11-18"),
         ]
 
+    def test_brokerage_csv_skips_nan_and_infinity_values(self, tmp_path: Path) -> None:
+        csv_path = tmp_path / "bad_nums.csv"
+        csv_path.write_text(
+            "Symbol,Acquired,Quantity,Cost Basis Per Share\n"
+            "VXUS,2026-04-15,NaN,$64.20\n"
+            "VTI,2026-04-15,10,Infinity\n"
+            "IXUS,2026-04-15,25,$65.00\n",
+            encoding="utf-8",
+        )
+        parsed = parse_brokerage_csv(csv_path)
+        assert [r.ticker for r in parsed.rows] == ["IXUS"]
+        assert parsed.skipped_rows == 2
+
 
 class TestNotificationSecurity:
     def test_ntfy_redacts_secret_topic_in_errors_and_dry_run_and_validates_scheme(
