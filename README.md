@@ -109,3 +109,7 @@ launchctl load ~/Library/LaunchAgents/com.local.tlh.plist
 ```bash
 pytest -v
 ```
+
+## License
+
+MIT License — see [LICENSE](LICENSE).

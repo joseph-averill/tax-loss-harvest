@@ -7,6 +7,7 @@ name = "tax-loss-harvest"
 version = "0.1.0"
 description = "Lightweight, local-first CLI tool for ETF tax-loss harvesting reminders with wash-sale safety checks."
 readme = "README.md"
+license = { text = "MIT" }
 requires-python = ">=3.11"
 dependencies = [
     "yfinance>=0.2.40",
