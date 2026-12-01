@@ -1,0 +1,302 @@
+"""Unit tests for pure TLH engine logic: thresholds, wash-sale windows, partners, cooldowns."""
+
+from __future__ import annotations
+
+from datetime import date
+
+import pytest
+
+from tlh.engine import (
+    apply_state_updates,
+    calculate_pnl,
+    classify_holding_period,
+    evaluate_portfolio,
+    get_active_wash_windows,
+)
+from tlh.models import (
+    ActivityEntry,
+    ActivityType,
+    AlertRecord,
+    HoldingPeriod,
+    LotStatus,
+    PortfolioConfig,
+    State,
+    TaxLot,
+    ThresholdMode,
+    Thresholds,
+    TickerGroup,
+)
+
+
+def _base_config(
+    lots: list[TaxLot],
+    activity_log: list[ActivityEntry] | None = None,
+    thresholds: Thresholds | None = None,
+) -> PortfolioConfig:
+    return PortfolioConfig(
+        ntfy_topic="test-topic-secret",
+        thresholds=thresholds or Thresholds(),
+        groups={
+            "intl_total": TickerGroup(
+                identical=("VXUS", "VTIAX"),
+                partners=("IXUS", "VEU"),
+            ),
+            "us_total": TickerGroup(
+                identical=("VTI", "VTSAX"),
+                partners=("ITOT", "SCHB"),
+            ),
+        },
+        lots=lots,
+        activity_log=activity_log or [],
+    )
+
+
+class TestPnLAndThresholds:
+    def test_both_thresholds_exact_boundary_triggers(self) -> None:
+        # 100 shares @ $100 basis = $10,000; price $95 -> $500 loss (5.0%)
+        lot = TaxLot("lot_01", "taxable", "VXUS", "intl_total", date(2025, 1, 1), 100.0, 100.0)
+        cfg = _base_config([lot])
+        results = evaluate_portfolio(cfg, {"VXUS": 95.0}, State(), date(2026, 11, 30))
+        assert len(results) == 1
+        ev = results[0]
+        assert ev.status == LotStatus.ALERTABLE
+        assert ev.loss_dollars == pytest.approx(500.0)
+        assert ev.loss_percent == pytest.approx(5.0)
+        assert ev.recommended_partner == "IXUS"
+        assert ev.quiet_period_end_date == date(2026, 12, 31)
+
+    def test_both_mode_requires_dollar_and_percent(self) -> None:
+        # Small lot: $2,000 basis, 10% drop = $200 loss (< $500) -> BELOW_THRESHOLD
+        small_lot = TaxLot("lot_small", "taxable", "VXUS", "intl_total", date(2025, 1, 1), 20.0, 100.0)
+        # Large lot: $100,000 basis, 1% drop = $1,000 loss (< 5%) -> BELOW_THRESHOLD
+        large_lot = TaxLot("lot_large", "taxable", "VTI", "us_total", date(2025, 1, 1), 1000.0, 100.0)
+        cfg = _base_config([small_lot, large_lot])
+        results = evaluate_portfolio(cfg, {"VXUS": 90.0, "VTI": 99.0}, State(), date(2026, 11, 30))
+        assert [r.status for r in results] == [LotStatus.BELOW_THRESHOLD, LotStatus.BELOW_THRESHOLD]
+
+    def test_either_mode_triggers_on_single_threshold(self) -> None:
+        small_lot = TaxLot("lot_small", "taxable", "VXUS", "intl_total", date(2025, 1, 1), 20.0, 100.0)
+        large_lot = TaxLot("lot_large", "taxable", "VTI", "us_total", date(2025, 1, 1), 1000.0, 100.0)
+        thresholds = Thresholds(threshold_mode=ThresholdMode.EITHER)
+        cfg = _base_config([small_lot, large_lot], thresholds=thresholds)
+        results = evaluate_portfolio(cfg, {"VXUS": 90.0, "VTI": 99.0}, State(), date(2026, 11, 30))
+        assert [r.status for r in results] == [LotStatus.ALERTABLE, LotStatus.ALERTABLE]
+
+    def test_gain_never_triggers_even_with_zero_thresholds(self) -> None:
+        lot = TaxLot("lot_01", "taxable", "VXUS", "intl_total", date(2025, 1, 1), 100.0, 60.0)
+        thresholds = Thresholds(min_loss_dollars=0.0, min_loss_percent=0.0, threshold_mode=ThresholdMode.EITHER)
+        cfg = _base_config([lot], thresholds=thresholds)
+        results = evaluate_portfolio(cfg, {"VXUS": 65.0}, State(), date(2026, 11, 30))
+        assert results[0].status == LotStatus.BELOW_THRESHOLD
+        assert results[0].unrealized_pnl == pytest.approx(500.0)
+        assert results[0].loss_dollars == 0.0
+
+    def test_holding_period_365_vs_366_days(self) -> None:
+        assert classify_holding_period(date(2025, 11, 30), date(2026, 11, 30)) == HoldingPeriod.SHORT_TERM
+        assert classify_holding_period(date(2025, 11, 29), date(2026, 11, 30)) == HoldingPeriod.LONG_TERM
+
+    def test_missing_price_marks_unavailable_without_affecting_other_lots(self) -> None:
+        lot1 = TaxLot("lot_01", "taxable", "VXUS", "intl_total", date(2025, 1, 1), 100.0, 100.0)
+        lot2 = TaxLot("lot_02", "taxable", "VTI", "us_total", date(2025, 1, 1), 100.0, 100.0)
+        cfg = _base_config([lot1, lot2])
+        results = evaluate_portfolio(cfg, {"VTI": 90.0}, State(), date(2026, 11, 30))
+        assert results[0].status == LotStatus.PRICE_UNAVAILABLE
+        assert results[1].status == LotStatus.ALERTABLE
+
+    def test_calculate_pnl_values(self) -> None:
+        lot = TaxLot("lot_01", "taxable", "VXUS", "intl_total", date(2025, 1, 1), 150.0, 64.20)
+        mv, pnl, loss_d, loss_p = calculate_pnl(lot, 60.0)
+        assert mv == pytest.approx(9000.0)
+        assert pnl == pytest.approx(-630.0)
+        assert loss_d == pytest.approx(630.0)
+        assert loss_p == pytest.approx(630.0 / 9630.0 * 100.0)
+
+
+class TestWashSaleRules:
+    def test_single_lot_bought_within_30_days_is_not_blocked_by_itself(self) -> None:
+        lot = TaxLot("lot_01", "taxable", "VXUS", "intl_total", date(2026, 11, 20), 100.0, 100.0)
+        cfg = _base_config([lot])
+        results = evaluate_portfolio(cfg, {"VXUS": 90.0}, State(), date(2026, 11, 30))
+        assert results[0].status == LotStatus.ALERTABLE
+
+    def test_other_taxable_lot_at_day_30_blocks_and_day_31_allows(self) -> None:
+        target = TaxLot("lot_01", "taxable", "VXUS", "intl_total", date(2025, 1, 1), 100.0, 100.0)
+        recent = TaxLot("lot_02", "taxable", "VXUS", "intl_total", date(2026, 10, 31), 10.0, 95.0)
+        cfg = _base_config([target, recent])
+
+        # Day 30 (2026-11-30 - 2026-10-31 == 30) -> BLOCKED, safe on 2026-12-01
+        res_day30 = evaluate_portfolio(cfg, {"VXUS": 90.0}, State(), date(2026, 11, 30))
+        assert res_day30[0].status == LotStatus.WASH_BLOCKED
+        assert res_day30[0].safe_on_date == date(2026, 12, 1)
+
+        # Day 31 (2026-12-01) -> ALERTABLE
+        res_day31 = evaluate_portfolio(cfg, {"VXUS": 90.0}, State(), date(2026, 12, 1))
+        assert res_day31[0].status == LotStatus.ALERTABLE
+
+    def test_ira_lot_of_identical_ticker_blocks_taxable_harvest(self) -> None:
+        taxable = TaxLot("lot_01", "taxable", "VXUS", "intl_total", date(2025, 1, 1), 100.0, 100.0)
+        ira = TaxLot("lot_ira", "ira", "VTIAX", "intl_total", date(2026, 11, 15), 25.0, 34.0)
+        cfg = _base_config([taxable, ira])
+        results = evaluate_portfolio(cfg, {"VXUS": 90.0, "VTIAX": 30.0}, State(), date(2026, 11, 30))
+
+        assert results[0].status == LotStatus.WASH_BLOCKED
+        assert results[0].safe_on_date == date(2026, 12, 16)
+        assert "VTIAX" in results[0].reason
+        assert results[1].status == LotStatus.BLOCKER_ONLY
+
+    def test_activity_log_buy_or_drip_in_ira_blocks_at_day_30_and_clears_at_day_31(self) -> None:
+        taxable = TaxLot("lot_01", "taxable", "VXUS", "intl_total", date(2025, 1, 1), 100.0, 100.0)
+        activity = [
+            ActivityEntry(
+                type=ActivityType.BUY_OR_DRIP,
+                group="intl_total",
+                ticker="VTIAX",
+                account="ira",
+                date=date(2026, 10, 31),
+            )
+        ]
+        cfg = _base_config([taxable], activity_log=activity)
+
+        blocked = evaluate_portfolio(cfg, {"VXUS": 90.0}, State(), date(2026, 11, 30))
+        assert blocked[0].status == LotStatus.WASH_BLOCKED
+        assert blocked[0].safe_on_date == date(2026, 12, 1)
+
+        clear = evaluate_portfolio(cfg, {"VXUS": 90.0}, State(), date(2026, 12, 1))
+        assert clear[0].status == LotStatus.ALERTABLE
+
+    def test_recent_partner_purchase_does_not_block_selling_primary(self) -> None:
+        vxus = TaxLot("lot_01", "taxable", "VXUS", "intl_total", date(2025, 1, 1), 100.0, 100.0)
+        ixus = TaxLot("lot_02", "taxable", "IXUS", "intl_total", date(2026, 11, 25), 50.0, 65.0)
+        cfg = _base_config([vxus, ixus])
+        results = evaluate_portfolio(cfg, {"VXUS": 90.0, "IXUS": 65.0}, State(), date(2026, 11, 30))
+        assert results[0].status == LotStatus.ALERTABLE
+        assert results[0].recommended_partner == "IXUS"
+
+
+class TestPartnerSelection:
+    def test_skips_partner_sold_at_loss_within_30_days(self) -> None:
+        lot = TaxLot("lot_01", "taxable", "VXUS", "intl_total", date(2025, 1, 1), 100.0, 100.0)
+        activity = [
+            ActivityEntry(
+                type=ActivityType.LOSS_SALE,
+                group="intl_total",
+                ticker="IXUS",
+                account="taxable",
+                date=date(2026, 11, 10),
+            )
+        ]
+        cfg = _base_config([lot], activity_log=activity)
+
+        # IXUS blocked until 2026-12-11 -> falls back to VEU
+        res = evaluate_portfolio(cfg, {"VXUS": 90.0}, State(), date(2026, 11, 30))
+        assert res[0].status == LotStatus.ALERTABLE
+        assert res[0].recommended_partner == "VEU"
+
+        # On 2026-12-11, IXUS is safe again
+        res_later = evaluate_portfolio(cfg, {"VXUS": 90.0}, State(), date(2026, 12, 11))
+        assert res_later[0].recommended_partner == "IXUS"
+
+    def test_all_partners_blocked_marks_lot_wash_blocked_with_earliest_safe_date(self) -> None:
+        lot = TaxLot("lot_01", "taxable", "VXUS", "intl_total", date(2025, 1, 1), 100.0, 100.0)
+        activity = [
+            ActivityEntry(ActivityType.LOSS_SALE, "intl_total", "IXUS", "taxable", date(2026, 11, 15)),
+            ActivityEntry(ActivityType.LOSS_SALE, "intl_total", "VEU", "taxable", date(2026, 11, 5)),
+        ]
+        cfg = _base_config([lot], activity_log=activity)
+        res = evaluate_portfolio(cfg, {"VXUS": 90.0}, State(), date(2026, 11, 30))
+        assert res[0].status == LotStatus.WASH_BLOCKED
+        # VEU clears first: 2026-11-05 + 31 days = 2026-12-06
+        assert res[0].safe_on_date == date(2026, 12, 6)
+
+    def test_multi_hop_partner_cycling_and_identical_loss_sale_protection(self) -> None:
+        # User previously harvested VXUS -> IXUS, and now IXUS drops too!
+        lot = TaxLot("lot_ixus", "taxable", "IXUS", "intl_total", date(2026, 10, 1), 100.0, 100.0)
+
+        # Case 1: No recent loss sales -> prefers next partner VEU
+        cfg1 = _base_config([lot])
+        res1 = evaluate_portfolio(cfg1, {"IXUS": 90.0}, State(), date(2026, 11, 30))
+        assert res1[0].status == LotStatus.ALERTABLE
+        assert res1[0].recommended_partner == "VEU"
+
+        # Case 2: VEU recently sold at a loss, VXUS was sold > 30 days ago -> cycles back to VXUS
+        cfg2 = _base_config(
+            [lot],
+            activity_log=[
+                ActivityEntry(ActivityType.LOSS_SALE, "intl_total", "VEU", "taxable", date(2026, 11, 20)),
+                ActivityEntry(ActivityType.LOSS_SALE, "intl_total", "VXUS", "taxable", date(2026, 10, 1)),
+            ],
+        )
+        res2 = evaluate_portfolio(cfg2, {"IXUS": 90.0}, State(), date(2026, 11, 30))
+        assert res2[0].status == LotStatus.ALERTABLE
+        assert res2[0].recommended_partner == "VXUS"
+
+        # Case 3: VEU AND VTIAX (identical to VXUS!) sold within 30d -> VXUS is also unsafe -> blocked
+        cfg3 = _base_config(
+            [lot],
+            activity_log=[
+                ActivityEntry(ActivityType.LOSS_SALE, "intl_total", "VEU", "taxable", date(2026, 11, 20)),
+                ActivityEntry(ActivityType.LOSS_SALE, "intl_total", "VTIAX", "taxable", date(2026, 11, 10)),
+            ],
+        )
+        res3 = evaluate_portfolio(cfg3, {"IXUS": 90.0}, State(), date(2026, 11, 30))
+        assert res3[0].status == LotStatus.WASH_BLOCKED
+        assert res3[0].safe_on_date == date(2026, 12, 11)
+
+
+class TestCooldownAndState:
+    def test_cooldown_suppresses_until_day_7_and_realerts_on_additional_drop(self) -> None:
+        lot = TaxLot("lot_01", "taxable", "VXUS", "intl_total", date(2025, 1, 1), 100.0, 100.0)
+        cfg = _base_config([lot])
+
+        # Day 0: -6.0% -> ALERTABLE
+        ev0 = evaluate_portfolio(cfg, {"VXUS": 94.0}, State(), date(2026, 11, 1))
+        assert ev0[0].status == LotStatus.ALERTABLE
+        state = apply_state_updates(State(), ev0, date(2026, 11, 1))
+        assert "lot_01" in state.alerts
+        assert state.alerts["lot_01"].last_alert_loss_percent == pytest.approx(6.0)
+
+        # Day 6: -10.9% (+4.9% additional drop, < 5.0% and < 7 days) -> COOLDOWN
+        ev6 = evaluate_portfolio(cfg, {"VXUS": 89.1}, state, date(2026, 11, 7))
+        assert ev6[0].status == LotStatus.COOLDOWN
+        assert ev6[0].cooldown_until_date == date(2026, 11, 8)
+
+        # Day 2: -11.0% (+5.0% additional drop) -> RE-ALERT bypasses cooldown
+        ev_drop = evaluate_portfolio(cfg, {"VXUS": 89.0}, state, date(2026, 11, 3))
+        assert ev_drop[0].status == LotStatus.ALERTABLE
+        assert "deepened" in ev_drop[0].reason.lower()
+
+        # Day 7: -6.0% (cooldown elapsed) -> ALERTABLE
+        ev7 = evaluate_portfolio(cfg, {"VXUS": 94.0}, state, date(2026, 11, 8))
+        assert ev7[0].status == LotStatus.ALERTABLE
+
+    def test_recovery_resets_cooldown_state(self) -> None:
+        lot = TaxLot("lot_01", "taxable", "VXUS", "intl_total", date(2025, 1, 1), 100.0, 100.0)
+        cfg = _base_config([lot])
+        state = State(
+            last_run_date=date(2026, 11, 1),
+            alerts={"lot_01": AlertRecord(date(2026, 11, 1), 6.0, 94.0)},
+        )
+
+        # Recovers to -2% on Day 2 -> BELOW_THRESHOLD -> clears alert record
+        ev_recover = evaluate_portfolio(cfg, {"VXUS": 98.0}, state, date(2026, 11, 3))
+        assert ev_recover[0].status == LotStatus.BELOW_THRESHOLD
+        state = apply_state_updates(state, ev_recover, date(2026, 11, 3))
+        assert "lot_01" not in state.alerts
+
+        # Drops back to -6% on Day 4 -> alerts immediately!
+        ev_redrop = evaluate_portfolio(cfg, {"VXUS": 94.0}, state, date(2026, 11, 5))
+        assert ev_redrop[0].status == LotStatus.ALERTABLE
+
+    def test_active_wash_windows_helper(self) -> None:
+        lot = TaxLot("lot_01", "ira", "VTIAX", "intl_total", date(2026, 11, 20), 10.0, 35.0)
+        activity = [
+            ActivityEntry(ActivityType.LOSS_SALE, "intl_total", "VXUS", "taxable", date(2026, 11, 10)),
+            ActivityEntry(ActivityType.BUY_OR_DRIP, "intl_total", "VXUS", "ira", date(2026, 9, 1)),  # expired
+        ]
+        cfg = _base_config([lot], activity_log=activity)
+        windows = get_active_wash_windows(cfg, date(2026, 11, 30))
+        assert len(windows) == 2
+        assert windows[0].source == "loss_sale"
+        assert windows[0].safe_on_date == date(2026, 12, 11)
+        assert windows[1].source == "lot:lot_01"
+        assert windows[1].safe_on_date == date(2026, 12, 21)

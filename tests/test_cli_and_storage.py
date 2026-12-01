@@ -1,0 +1,277 @@
+"""Tests for storage validation, notifications, and CLI subcommands."""
+
+from __future__ import annotations
+
+import json
+from collections.abc import Iterable
+from pathlib import Path
+from unittest.mock import MagicMock, patch
+
+import pytest
+
+from tlh.cli import run_cli
+from tlh.notify import NotifyError, send_ntfy_alert
+from tlh.storage import ConfigError, load_portfolio, load_state
+
+
+class FakePriceProvider:
+    def __init__(self, prices: dict[str, float]) -> None:
+        self._prices = {k.upper(): v for k, v in prices.items()}
+
+    def get_latest_closes(self, tickers: Iterable[str]) -> dict[str, float]:
+        return {t.upper(): self._prices[t.upper()] for t in tickers if t.upper() in self._prices}
+
+
+def test_example_portfolio_file_is_valid() -> None:
+    repo_example = Path(__file__).resolve().parent.parent / "portfolio.example.json"
+    cfg = load_portfolio(repo_example)
+    assert cfg.thresholds.threshold_mode.value == "both"
+    assert len(cfg.lots) == 2
+    assert len(cfg.activity_log) == 2
+
+
+def test_init_and_no_overwrite_without_force(tmp_path: Path) -> None:
+    config_path = tmp_path / "portfolio.json"
+    assert run_cli(["init", "--config", str(config_path)]) == 0
+    assert config_path.exists()
+
+    # Refuses overwrite without --force
+    assert run_cli(["init", "--config", str(config_path)]) == 1
+
+    # Succeeds with --force
+    assert run_cli(["init", "--config", str(config_path), "--force"]) == 0
+
+
+def test_storage_validation_errors(tmp_path: Path) -> None:
+    bad_path = tmp_path / "bad.json"
+    bad_path.write_text(
+        json.dumps(
+            {
+                "ntfy_topic": "abc",
+                "groups": {"intl_total": {"identical": ["VXUS"], "partners": ["IXUS"]}},
+                "lots": [
+                    {
+                        "id": "lot_01",
+                        "account": "taxable",
+                        "ticker": "UNKNOWN",
+                        "group": "intl_total",
+                        "purchase_date": "2026-01-01",
+                        "shares": 10,
+                        "cost_basis_per_share": 50,
+                    }
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    with pytest.raises(ConfigError, match="not listed in groups.intl_total"):
+        load_portfolio(bad_path)
+
+
+def test_cli_add_lot_log_activity_check_and_harvest_workflow(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    config_path = tmp_path / "portfolio.json"
+    state_path = tmp_path / "state.json"
+
+    assert run_cli(["init", "--config", str(config_path)]) == 0
+
+    # Add a second taxable lot (VTI)
+    rc = run_cli(
+        [
+            "add-lot",
+            "--config",
+            str(config_path),
+            "--account",
+            "taxable",
+            "--ticker",
+            "VTI",
+            "--group",
+            "us_total",
+            "--date",
+            "2025-05-01",
+            "--shares",
+            "50",
+            "--cost-basis",
+            "280.0",
+        ]
+    )
+    assert rc == 0
+    cfg = load_portfolio(config_path)
+    assert [lot.id for lot in cfg.lots] == ["lot_01", "lot_02"]
+
+    # Dry-run check with big drops on both lots -> prints grouped alert, does not write state.json
+    provider = FakePriceProvider({"VXUS": 58.0, "VTI": 250.0})
+    rc = run_cli(
+        [
+            "check",
+            "--config",
+            str(config_path),
+            "--state",
+            str(state_path),
+            "--dry-run",
+            "--date",
+            "2026-11-30",
+        ],
+        price_provider=provider,
+    )
+    assert rc == 0
+    out = capsys.readouterr().out
+    assert "DRY RUN" in out
+    assert "Buy IXUS" in out
+    assert "Buy ITOT" in out
+    assert not state_path.exists()
+
+    # Real check using TLH_NTFY_TOPIC env var and mocked requests.post
+    monkeypatch.setenv("TLH_NTFY_TOPIC", "my-unguessable-secret-topic")
+    mock_resp = MagicMock()
+    mock_resp.raise_for_status.return_value = None
+    with patch("tlh.notify.requests.post", return_value=mock_resp) as mock_post:
+        rc = run_cli(
+            [
+                "check",
+                "--config",
+                str(config_path),
+                "--state",
+                str(state_path),
+                "--date",
+                "2026-11-30",
+            ],
+            price_provider=provider,
+        )
+        assert rc == 0
+        assert mock_post.call_count == 1
+        called_url = mock_post.call_args.args[0]
+        assert called_url == "https://ntfy.sh/my-unguessable-secret-topic"
+
+    assert state_path.exists()
+    state = load_state(state_path)
+    assert set(state.alerts.keys()) == {"lot_01", "lot_02"}
+
+    # Running check again same day suppresses alerts due to cooldown
+    with patch("tlh.notify.requests.post", return_value=mock_resp) as mock_post:
+        rc = run_cli(
+            [
+                "check",
+                "--config",
+                str(config_path),
+                "--state",
+                str(state_path),
+                "--date",
+                "2026-11-30",
+            ],
+            price_provider=provider,
+        )
+        assert rc == 0
+        assert mock_post.call_count == 0
+
+    # Harvest lot_01 into IXUS -> removes lot_01, appends loss_sale, adds lot_03, clears lot_01 alert
+    rc = run_cli(
+        [
+            "harvest",
+            "lot_01",
+            "--config",
+            str(config_path),
+            "--state",
+            str(state_path),
+            "--date",
+            "2026-11-30",
+            "--replacement",
+            "IXUS",
+            "--replacement-shares",
+            "140",
+            "--replacement-price",
+            "62.10",
+        ]
+    )
+    assert rc == 0
+    cfg_after = load_portfolio(config_path)
+    assert [lot.id for lot in cfg_after.lots] == ["lot_02", "lot_03"]
+    assert cfg_after.lots[1].ticker == "IXUS"
+    assert len(cfg_after.activity_log) == 1
+    assert cfg_after.activity_log[0].type.value == "loss_sale"
+    assert cfg_after.activity_log[0].ticker == "VXUS"
+    assert cfg_after.activity_log[0].replacement_ticker == "IXUS"
+
+    state_after = load_state(state_path)
+    assert "lot_01" not in state_after.alerts
+    assert "lot_02" in state_after.alerts
+
+    # Log an IRA DRIP activity and verify status displays active wash-sale windows without mutating state
+    rc = run_cli(
+        [
+            "log-activity",
+            "--config",
+            str(config_path),
+            "--type",
+            "buy_or_drip",
+            "--group",
+            "us_total",
+            "--ticker",
+            "VTI",
+            "--account",
+            "ira",
+            "--date",
+            "2026-11-25",
+        ]
+    )
+    assert rc == 0
+
+    rc = run_cli(
+        [
+            "status",
+            "--config",
+            str(config_path),
+            "--state",
+            str(state_path),
+            "--date",
+            "2026-11-30",
+        ],
+        price_provider=FakePriceProvider({"VTI": 250.0, "IXUS": 62.10}),
+    )
+    assert rc == 0
+    status_out = capsys.readouterr().out
+    assert "WASH_BLOCKED" in status_out
+    assert "Active 30-day wash-sale windows:" in status_out
+    assert "loss_sale" in status_out
+
+
+def test_partial_harvest_reduces_lot_shares(tmp_path: Path) -> None:
+    config_path = tmp_path / "portfolio.json"
+    state_path = tmp_path / "state.json"
+    assert run_cli(["init", "--config", str(config_path)]) == 0
+
+    rc = run_cli(
+        [
+            "harvest",
+            "lot_01",
+            "--config",
+            str(config_path),
+            "--state",
+            str(state_path),
+            "--date",
+            "2026-11-30",
+            "--shares",
+            "50",
+            "--replacement",
+            "IXUS",
+        ]
+    )
+    assert rc == 0
+    cfg = load_portfolio(config_path)
+    assert len(cfg.lots) == 1
+    assert cfg.lots[0].id == "lot_01"
+    assert cfg.lots[0].shares == pytest.approx(100.0)
+
+
+def test_notify_rejects_placeholder_topic_when_not_dry_run() -> None:
+    with pytest.raises(NotifyError, match="ntfy_topic is not configured"):
+        send_ntfy_alert(
+            server="https://ntfy.sh",
+            topic="replace-with-unguessable-topic",
+            title="Test",
+            body="Body",
+            dry_run=False,
+        )

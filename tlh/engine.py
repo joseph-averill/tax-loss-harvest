@@ -1,0 +1,423 @@
+"""Pure domain functions for P&L, wash-sale windows, partner selection, and cooldowns."""
+
+from __future__ import annotations
+
+from datetime import date, timedelta
+
+from tlh.models import (
+    ActiveWashWindow,
+    ActivityEntry,
+    ActivityType,
+    AlertRecord,
+    HoldingPeriod,
+    LotEvaluation,
+    LotStatus,
+    PortfolioConfig,
+    State,
+    TaxLot,
+    ThresholdMode,
+    Thresholds,
+    TickerGroup,
+)
+
+WASH_SALE_DAYS = 30
+LONG_TERM_HOLDING_DAYS = 365
+
+
+def calculate_pnl(lot: TaxLot, current_price: float) -> tuple[float, float, float, float]:
+    """Return (market_value, unrealized_pnl, loss_dollars, loss_percent)."""
+    cost_basis = lot.cost_basis_total
+    market_value = lot.shares * current_price
+    unrealized_pnl = market_value - cost_basis
+    loss_dollars = max(0.0, -unrealized_pnl)
+    loss_percent = (loss_dollars / cost_basis) * 100.0 if cost_basis > 0 else 0.0
+    return market_value, unrealized_pnl, loss_dollars, loss_percent
+
+
+def classify_holding_period(purchase_date: date, as_of_date: date) -> HoldingPeriod:
+    """Return LONG_TERM if held strictly more than 365 days, otherwise SHORT_TERM."""
+    days_held = (as_of_date - purchase_date).days
+    if days_held > LONG_TERM_HOLDING_DAYS:
+        return HoldingPeriod.LONG_TERM
+    return HoldingPeriod.SHORT_TERM
+
+
+def meets_loss_threshold(
+    loss_dollars: float,
+    loss_percent: float,
+    thresholds: Thresholds,
+) -> bool:
+    """Check whether unrealized loss meets the configured thresholds."""
+    if loss_dollars <= 0.0:
+        return False
+    dollars_ok = loss_dollars >= thresholds.min_loss_dollars
+    percent_ok = loss_percent >= thresholds.min_loss_percent
+    if thresholds.threshold_mode == ThresholdMode.BOTH:
+        return dollars_ok and percent_ok
+    return dollars_ok or percent_ok
+
+
+def resolve_identical_set(ticker: str, group: TickerGroup) -> set[str]:
+    """Return the set of tickers substantially identical to `ticker` within `group`."""
+    upper = ticker.upper()
+    if upper in group.identical:
+        return set(group.identical)
+    return {upper}
+
+
+def resolve_identical_and_partners(
+    ticker: str,
+    group: TickerGroup,
+) -> tuple[set[str], list[str]]:
+    """Resolve identical tickers and ordered replacement candidates for `ticker`.
+
+    - If `ticker` is in `group.identical`, candidates are `group.partners`.
+    - If `ticker` is in `group.partners` (e.g., after a prior harvest), candidates are
+      the other partners in `group.partners` followed by the primary ticker in
+      `group.identical` (supporting multi-hop cycling).
+    """
+    upper = ticker.upper()
+    if upper in group.identical:
+        identical_set = set(group.identical)
+        candidates = [t for t in group.partners if t not in identical_set]
+        return identical_set, candidates
+
+    identical_set = {upper}
+    candidates = [t for t in group.partners if t != upper]
+    if group.identical:
+        primary = group.identical[0]
+        if primary != upper and primary not in candidates:
+            candidates.append(primary)
+    return identical_set, candidates
+
+
+def check_purchase_wash_sale(
+    lot: TaxLot,
+    identical_tickers: set[str],
+    all_lots: list[TaxLot],
+    activity_log: list[ActivityEntry],
+    as_of_date: date,
+) -> tuple[bool, date | None, str]:
+    """Check whether selling `lot` on `as_of_date` is blocked by an identical buy/DRIP within ±30 days.
+
+    Selling the entire `lot` itself within 30 days of purchasing `lot` is not a wash sale
+    with itself, so `lot.id` is excluded from lot blockers. Any *other* lot in any account
+    or any `buy_or_drip` activity entry within ±30 calendar days blocks the harvest.
+    """
+    blockers: list[tuple[date, str]] = []
+
+    for other in all_lots:
+        if other.id == lot.id:
+            continue
+        if other.ticker.upper() not in identical_tickers:
+            continue
+        if abs((as_of_date - other.purchase_date).days) <= WASH_SALE_DAYS:
+            blockers.append(
+                (
+                    other.purchase_date,
+                    f"lot {other.id} ({other.ticker}, {other.account}) bought {other.purchase_date.isoformat()}",
+                )
+            )
+
+    for entry in activity_log:
+        if entry.type != ActivityType.BUY_OR_DRIP:
+            continue
+        if entry.ticker.upper() not in identical_tickers:
+            continue
+        if abs((as_of_date - entry.date).days) <= WASH_SALE_DAYS:
+            blockers.append(
+                (
+                    entry.date,
+                    f"buy/DRIP of {entry.ticker} ({entry.account}) on {entry.date.isoformat()}",
+                )
+            )
+
+    if not blockers:
+        return False, None, ""
+
+    latest_date, latest_desc = max(blockers, key=lambda item: item[0])
+    safe_on = latest_date + timedelta(days=WASH_SALE_DAYS + 1)
+    return True, safe_on, f"Blocked by {latest_desc}; safe on {safe_on.isoformat()}"
+
+
+def select_safe_partner(
+    candidate_partners: list[str],
+    group: TickerGroup,
+    activity_log: list[ActivityEntry],
+    as_of_date: date,
+) -> tuple[str | None, date | None, str]:
+    """Select the first candidate partner not blocked by a loss sale within ±30 days."""
+    if not candidate_partners:
+        return None, None, "No replacement partners configured in group"
+
+    partner_safe_dates: list[date] = []
+
+    for partner in candidate_partners:
+        partner_identicals = resolve_identical_set(partner, group)
+        blocking_sales = [
+            entry.date
+            for entry in activity_log
+            if entry.type == ActivityType.LOSS_SALE
+            and entry.ticker.upper() in partner_identicals
+            and abs((as_of_date - entry.date).days) <= WASH_SALE_DAYS
+        ]
+        if not blocking_sales:
+            return partner, None, ""
+        partner_safe_dates.append(max(blocking_sales) + timedelta(days=WASH_SALE_DAYS + 1))
+
+    earliest_safe = min(partner_safe_dates)
+    return (
+        None,
+        earliest_safe,
+        f"All replacement partners blocked by recent loss sales; earliest safe on {earliest_safe.isoformat()}",
+    )
+
+
+def check_cooldown(
+    lot_id: str,
+    loss_percent: float,
+    state: State,
+    thresholds: Thresholds,
+    as_of_date: date,
+) -> tuple[bool, date | None, str]:
+    """Determine whether an eligible lot should alert or is suppressed by cooldown."""
+    record = state.alerts.get(lot_id)
+    if record is None:
+        return True, None, "Meets loss threshold and wash-sale checks"
+
+    additional_drop = loss_percent - record.last_alert_loss_percent
+    if additional_drop >= thresholds.re_alert_additional_drop_percent:
+        return (
+            True,
+            None,
+            f"Re-alert: loss deepened by +{additional_drop:.1f}% since {record.last_alert_date.isoformat()}",
+        )
+
+    days_since = (as_of_date - record.last_alert_date).days
+    if days_since >= thresholds.alert_cooldown_days:
+        return (
+            True,
+            None,
+            f"Cooldown elapsed ({days_since}d >= {thresholds.alert_cooldown_days}d)",
+        )
+
+    cooldown_until = record.last_alert_date + timedelta(days=thresholds.alert_cooldown_days)
+    return (
+        False,
+        cooldown_until,
+        f"Alerted {record.last_alert_date.isoformat()} at -{record.last_alert_loss_percent:.1f}%; "
+        f"cooldown until {cooldown_until.isoformat()}",
+    )
+
+
+def evaluate_lot(
+    lot: TaxLot,
+    config: PortfolioConfig,
+    prices: dict[str, float],
+    state: State,
+    as_of_date: date,
+) -> LotEvaluation:
+    """Evaluate a single tax lot against prices, thresholds, wash-sale rules, and cooldown."""
+    price = prices.get(lot.ticker.upper())
+    market_value: float | None = None
+    unrealized_pnl: float | None = None
+    loss_dollars = 0.0
+    loss_percent = 0.0
+    holding_period = classify_holding_period(lot.purchase_date, as_of_date)
+
+    if price is not None:
+        market_value, unrealized_pnl, loss_dollars, loss_percent = calculate_pnl(lot, price)
+
+    if not lot.is_taxable:
+        return LotEvaluation(
+            lot=lot,
+            status=LotStatus.BLOCKER_ONLY,
+            current_price=price,
+            market_value=market_value,
+            unrealized_pnl=unrealized_pnl,
+            loss_dollars=loss_dollars,
+            loss_percent=loss_percent,
+            holding_period=holding_period,
+            reason=f"Non-taxable account ({lot.account}); tracked for wash-sale blocking only",
+        )
+
+    if price is None:
+        return LotEvaluation(
+            lot=lot,
+            status=LotStatus.PRICE_UNAVAILABLE,
+            holding_period=holding_period,
+            reason=f"No closing price available for {lot.ticker}",
+        )
+
+    if not meets_loss_threshold(loss_dollars, loss_percent, config.thresholds):
+        return LotEvaluation(
+            lot=lot,
+            status=LotStatus.BELOW_THRESHOLD,
+            current_price=price,
+            market_value=market_value,
+            unrealized_pnl=unrealized_pnl,
+            loss_dollars=loss_dollars,
+            loss_percent=loss_percent,
+            holding_period=holding_period,
+            reason="Below configured loss threshold",
+        )
+
+    group = config.groups[lot.group]
+    identical_tickers, candidate_partners = resolve_identical_and_partners(lot.ticker, group)
+
+    is_blocked, safe_on, block_reason = check_purchase_wash_sale(
+        lot=lot,
+        identical_tickers=identical_tickers,
+        all_lots=config.lots,
+        activity_log=config.activity_log,
+        as_of_date=as_of_date,
+    )
+    if is_blocked:
+        return LotEvaluation(
+            lot=lot,
+            status=LotStatus.WASH_BLOCKED,
+            current_price=price,
+            market_value=market_value,
+            unrealized_pnl=unrealized_pnl,
+            loss_dollars=loss_dollars,
+            loss_percent=loss_percent,
+            holding_period=holding_period,
+            reason=block_reason,
+            safe_on_date=safe_on,
+        )
+
+    partner, partner_safe_on, partner_reason = select_safe_partner(
+        candidate_partners=candidate_partners,
+        group=group,
+        activity_log=config.activity_log,
+        as_of_date=as_of_date,
+    )
+    if partner is None:
+        return LotEvaluation(
+            lot=lot,
+            status=LotStatus.WASH_BLOCKED,
+            current_price=price,
+            market_value=market_value,
+            unrealized_pnl=unrealized_pnl,
+            loss_dollars=loss_dollars,
+            loss_percent=loss_percent,
+            holding_period=holding_period,
+            reason=partner_reason,
+            safe_on_date=partner_safe_on,
+        )
+
+    should_alert, cooldown_until, cooldown_reason = check_cooldown(
+        lot_id=lot.id,
+        loss_percent=loss_percent,
+        state=state,
+        thresholds=config.thresholds,
+        as_of_date=as_of_date,
+    )
+    if not should_alert:
+        return LotEvaluation(
+            lot=lot,
+            status=LotStatus.COOLDOWN,
+            current_price=price,
+            market_value=market_value,
+            unrealized_pnl=unrealized_pnl,
+            loss_dollars=loss_dollars,
+            loss_percent=loss_percent,
+            holding_period=holding_period,
+            recommended_partner=partner,
+            reason=cooldown_reason,
+            cooldown_until_date=cooldown_until,
+        )
+
+    return LotEvaluation(
+        lot=lot,
+        status=LotStatus.ALERTABLE,
+        current_price=price,
+        market_value=market_value,
+        unrealized_pnl=unrealized_pnl,
+        loss_dollars=loss_dollars,
+        loss_percent=loss_percent,
+        holding_period=holding_period,
+        recommended_partner=partner,
+        reason=cooldown_reason,
+        quiet_period_end_date=as_of_date + timedelta(days=WASH_SALE_DAYS + 1),
+    )
+
+
+def evaluate_portfolio(
+    config: PortfolioConfig,
+    prices: dict[str, float],
+    state: State,
+    as_of_date: date,
+) -> list[LotEvaluation]:
+    """Evaluate all lots in `config`."""
+    normalized_prices = {ticker.upper(): price for ticker, price in prices.items()}
+    return [
+        evaluate_lot(lot, config, normalized_prices, state, as_of_date)
+        for lot in config.lots
+    ]
+
+
+def apply_state_updates(
+    state: State,
+    evaluations: list[LotEvaluation],
+    as_of_date: date,
+) -> State:
+    """Return updated State reflecting sent alerts and recovered lots."""
+    next_alerts = dict(state.alerts)
+    for ev in evaluations:
+        if ev.status == LotStatus.ALERTABLE and ev.current_price is not None:
+            next_alerts[ev.lot.id] = AlertRecord(
+                last_alert_date=as_of_date,
+                last_alert_loss_percent=round(ev.loss_percent, 4),
+                last_alert_price=round(ev.current_price, 4),
+            )
+        elif ev.status == LotStatus.BELOW_THRESHOLD:
+            # Recovery reset: allow immediate alert if the lot later drops again.
+            next_alerts.pop(ev.lot.id, None)
+
+    return State(last_run_date=as_of_date, alerts=next_alerts)
+
+
+def get_active_wash_windows(
+    config: PortfolioConfig,
+    as_of_date: date,
+) -> list[ActiveWashWindow]:
+    """Return active ±30-day wash-sale windows from activity_log and recent lots."""
+    windows: list[ActiveWashWindow] = []
+
+    for entry in config.activity_log:
+        if abs((as_of_date - entry.date).days) <= WASH_SALE_DAYS:
+            safe_on = entry.date + timedelta(days=WASH_SALE_DAYS + 1)
+            if entry.type == ActivityType.LOSS_SALE:
+                detail = f"Avoid buying {entry.ticker} (or identicals) until {safe_on.isoformat()}"
+            else:
+                detail = f"Blocks harvesting {entry.ticker} (or identicals) until {safe_on.isoformat()}"
+            windows.append(
+                ActiveWashWindow(
+                    source=entry.type.value,
+                    ticker=entry.ticker,
+                    group=entry.group,
+                    account=entry.account,
+                    event_date=entry.date,
+                    safe_on_date=safe_on,
+                    detail=detail,
+                )
+            )
+
+    for lot in config.lots:
+        if abs((as_of_date - lot.purchase_date).days) <= WASH_SALE_DAYS:
+            safe_on = lot.purchase_date + timedelta(days=WASH_SALE_DAYS + 1)
+            windows.append(
+                ActiveWashWindow(
+                    source=f"lot:{lot.id}",
+                    ticker=lot.ticker,
+                    group=lot.group,
+                    account=lot.account,
+                    event_date=lot.purchase_date,
+                    safe_on_date=safe_on,
+                    detail=f"Blocks harvesting other {lot.ticker} lots until {safe_on.isoformat()}",
+                )
+            )
+
+    windows.sort(key=lambda w: (w.safe_on_date, w.ticker))
+    return windows

@@ -1,0 +1,63 @@
+{
+  "ntfy_topic": "replace-with-unguessable-topic",
+  "ntfy_server": "https://ntfy.sh",
+  "gotify": {
+    "url": "https://gotify.example.com",
+    "token": "replace-with-gotify-app-token",
+    "priority": 5
+  },
+  "thresholds": {
+    "min_loss_dollars": 500.0,
+    "min_loss_percent": 5.0,
+    "threshold_mode": "both",
+    "alert_cooldown_days": 7,
+    "re_alert_additional_drop_percent": 5.0
+  },
+  "groups": {
+    "intl_total": {
+      "identical": ["VXUS", "VTIAX"],
+      "partners": ["IXUS", "VEU"]
+    },
+    "us_total": {
+      "identical": ["VTI", "VTSAX"],
+      "partners": ["ITOT", "SCHB"]
+    }
+  },
+  "lots": [
+    {
+      "id": "lot_01",
+      "account": "taxable",
+      "ticker": "VXUS",
+      "group": "intl_total",
+      "purchase_date": "2026-04-15",
+      "shares": 150.0,
+      "cost_basis_per_share": 64.20
+    },
+    {
+      "id": "lot_02",
+      "account": "taxable",
+      "ticker": "VTI",
+      "group": "us_total",
+      "purchase_date": "2025-03-10",
+      "shares": 40.0,
+      "cost_basis_per_share": 285.00
+    }
+  ],
+  "activity_log": [
+    {
+      "type": "buy_or_drip",
+      "group": "intl_total",
+      "ticker": "VXUS",
+      "account": "ira",
+      "date": "2026-09-22"
+    },
+    {
+      "type": "loss_sale",
+      "group": "intl_total",
+      "ticker": "VXUS",
+      "replacement_ticker": "IXUS",
+      "account": "taxable",
+      "date": "2026-10-01"
+    }
+  ]
+}

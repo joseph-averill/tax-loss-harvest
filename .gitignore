@@ -1,0 +1,33 @@
+# Personal portfolio, brokerage exports & runtime state (never commit)
+portfolio.json
+state.json
+*.local.json
+*.csv
+.env
+.env.*
+
+# Python virtual environments
+.venv/
+venv/
+env/
+
+# Python caches & build artifacts
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+dist/
+build/
+.eggs/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+
+# OS & editor files
+.DS_Store
+*.swp
+*.swo
+.vscode/
+.idea/
