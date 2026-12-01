@@ -752,3 +752,92 @@ def test_cli_aggregate_bundle_alert_and_multi_lot_harvest(
     assert len(cfg.activity_log) == 1
     assert cfg.activity_log[0].type.value == "loss_sale"
     assert "agg:taxable:VXUS" not in load_state(state_path).alerts
+
+
+def test_harvest_rejects_identical_replacement_ticker(tmp_path: Path) -> None:
+    config_path = tmp_path / "portfolio.json"
+    state_path = tmp_path / "state.json"
+    assert run_cli(["init", "--config", str(config_path)]) == 0
+    assert (
+        run_cli(
+            [
+                "add-lot",
+                "--config",
+                str(config_path),
+                "--account",
+                "taxable",
+                "--ticker",
+                "VXUS",
+                "--group",
+                "intl_total",
+                "--date",
+                "2026-01-01",
+                "--shares",
+                "100",
+                "--cost-basis",
+                "100.0",
+            ]
+        )
+        == 0
+    )
+
+    # Harvesting VXUS into substantially identical VTIAX or VXUS itself must be rejected
+    for bad_replacement in ("VTIAX", "VXUS"):
+        assert (
+            run_cli(
+                [
+                    "harvest",
+                    "lot_01",
+                    "--config",
+                    str(config_path),
+                    "--state",
+                    str(state_path),
+                    "--date",
+                    "2026-11-30",
+                    "--replacement",
+                    bad_replacement,
+                ]
+            )
+            == 1
+        )
+
+    # Partner harvest (VXUS -> IXUS) succeeds, and cycling back (IXUS -> VXUS) also succeeds
+    assert (
+        run_cli(
+            [
+                "harvest",
+                "lot_01",
+                "--config",
+                str(config_path),
+                "--state",
+                str(state_path),
+                "--date",
+                "2026-10-01",
+                "--replacement",
+                "IXUS",
+                "--replacement-shares",
+                "100",
+                "--replacement-price",
+                "90.0",
+            ]
+        )
+        == 0
+    )
+    rep_lot_id = load_portfolio(config_path).lots[0].id
+    assert (
+        run_cli(
+            [
+                "harvest",
+                rep_lot_id,
+                "--config",
+                str(config_path),
+                "--state",
+                str(state_path),
+                "--date",
+                "2026-11-30",
+                "--replacement",
+                "VXUS",
+            ]
+        )
+        == 0
+    )

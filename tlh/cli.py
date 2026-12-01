@@ -24,6 +24,7 @@ from tlh.engine import (
     filter_due_wash_sale_warnings,
     get_active_wash_sale_warnings,
     get_active_wash_windows,
+    resolve_identical_set,
 )
 from tlh.importers import (
     BrokerFormat,
@@ -339,6 +340,12 @@ def _cmd_harvest(args: argparse.Namespace) -> int:
         if replacement_ticker not in group.identical and replacement_ticker not in group.partners:
             raise ConfigError(
                 f"Replacement ticker {replacement_ticker!r} is not in group {first_lot.group!r}"
+            )
+        identical_set = resolve_identical_set(first_lot.ticker, group)
+        if replacement_ticker in identical_set:
+            raise ConfigError(
+                f"Replacement ticker {replacement_ticker!r} is substantially identical to "
+                f"sold ticker {first_lot.ticker!r} and would trigger a wash sale"
             )
 
     # Update or remove sold lot(s)
