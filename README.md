@@ -6,7 +6,7 @@ A lightweight, local-first Python CLI tool (`tlh`) that monitors ETF tax lots (m
 
 ## Features
 - **Local-first & privacy-safe:** No brokerage APIs, web servers, or cloud databases. Personal files default to `~/.config/tlh/` outside the repository, and `.gitignore` blocks `portfolio.json`, `state.json`, and `*.csv`.
-- **Brokerage CSV import & sync:** Sync downloaded cost-basis CSV files from **Fidelity**, **Vanguard**, and **Charles Schwab** (`tlh import-csv`) with `--dry-run` diffs and lot-ID preservation.
+- **Brokerage CSV import & sync:** Sync downloaded cost-basis CSV files from **Fidelity**, **Vanguard**, and **Charles Schwab** (`tlh import-csv`), and import IRA/401(k) Transaction History CSVs (`tlh import-activity`) to feed `buy_or_drip` dates into `activity_log` for cross-account wash-sale protection.
 - **Gotify + `ntfy.sh` push alerts:** Dispatch grouped summary notifications to Gotify (`TLH_GOTIFY_URL` + `TLH_GOTIFY_TOKEN`), `ntfy.sh` (`TLH_NTFY_TOPIC`), or both.
 - **Multi-account support:** Separate account names from tax types (`accounts` map supporting multiple `taxable`, `ira`, `roth_ira`, `401k`, `roth_401k`, `hsa`, and `tax_advantaged` accounts) so each account syncs independently via CSV while wash-sale checks span all accounts globally.
 - **Cross-account wash-sale protection & ongoing 30-day warnings:** Blocks harvesting if any identical ticker was purchased or DRIP'd within ±30 calendar days across **any** account via either `lots` or `activity_log`, and continues sending countdown wash-sale warning notifications throughout active 30-day post-harvest windows (configurable via `wash_sale_reminder_days`, default `1` day).
@@ -57,6 +57,7 @@ pip install -e ".[dev]"
 | `tlh add-account <name> --type taxable\|ira\|roth_ira\|401k\|roth_401k\|hsa\|tax_advantaged` | Register a named account (e.g. `fidelity_taxable`, `work_401k`) with its tax type |
 | `tlh test-notify [--dry-run]` | Send a test push notification to verify Gotify / `ntfy.sh` setup |
 | `tlh import-csv <file.csv> [--format auto\|fidelity\|vanguard\|schwab] [--account NAME] [--mode sync\|append] [--dry-run]` | Import & sync tax lots from a downloaded brokerage cost-basis CSV |
+| `tlh import-activity <file.csv> --account NAME [--format auto\|vanguard\|fidelity\|schwab] [--mode append\|sync] [--days N] [--dry-run]` | Import buy/DRIP dates from an IRA/401(k)/brokerage Transaction History CSV into `activity_log` |
 | `tlh check [--dry-run] [--date YYYY-MM-DD] [--all]` | Fetch closing prices, evaluate lots (hiding gain lots unless `--all`), send grouped Gotify / `ntfy.sh` alert, update `state.json` |
 | `tlh status [--date YYYY-MM-DD] [--all]` | Print read-only status of losing/actionable lots (or all lots with `--all`) and active 30-day wash-sale windows |
 | `tlh add-lot --account ... --ticker ... --group ... --date ... --shares ... --cost-basis ...` | Validate and append a tax lot (taxable or non-taxable blocker) |

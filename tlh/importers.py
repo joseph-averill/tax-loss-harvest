@@ -5,11 +5,11 @@ from __future__ import annotations
 import csv
 import re
 from dataclasses import dataclass, field
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 from enum import StrEnum
 from pathlib import Path
 
-from tlh.models import PortfolioConfig, TaxLot
+from tlh.models import ActivityEntry, ActivityType, PortfolioConfig, TaxLot
 from tlh.storage import ConfigError, generate_next_lot_id
 
 
@@ -95,6 +95,47 @@ _SKIP_ROW_MARKERS = {"total", "totals", "various", "pending", "sub-total", "subt
 _SCHWAB_TITLE_RE = re.compile(r"^\s*([A-Za-z][A-Za-z0-9.\-]{0,9})\s+Lot\s+Details\b", re.IGNORECASE)
 _FIDELITY_TITLE_RE = re.compile(r"\bTax\s+Lots\s+(?:for\s+)?([A-Za-z][A-Za-z0-9.\-]{0,9})\b", re.IGNORECASE)
 
+# Transaction history CSV header aliases (for `tlh import-activity`)
+_TX_DATE_HEADERS = {
+    "trade date",
+    "run date",
+    "date",
+    "transaction date",
+    "activity date",
+    "settlement date",
+}
+_TX_ACTION_HEADERS = {
+    "transaction type",
+    "action",
+    "type",
+    "activity",
+}
+_TX_DESC_HEADERS = {
+    "transaction description",
+    "description",
+    "security description",
+}
+
+_BUY_ACTION_PATTERNS = (
+    re.compile(r"\bbuy\b", re.IGNORECASE),
+    re.compile(r"\bbought\b", re.IGNORECASE),
+    re.compile(r"\breinvest", re.IGNORECASE),
+    re.compile(r"\bpurchase\b", re.IGNORECASE),
+    re.compile(r"\bexchange\s+in\b", re.IGNORECASE),
+    re.compile(r"\bautomatic\s+investment\b", re.IGNORECASE),
+)
+_EXCLUDE_ACTION_PATTERNS = (
+    re.compile(r"\bsell\b", re.IGNORECASE),
+    re.compile(r"\bsold\b", re.IGNORECASE),
+    re.compile(r"\bredemption\b", re.IGNORECASE),
+    re.compile(r"\bexchange\s+out\b", re.IGNORECASE),
+    re.compile(r"\bsweep\b", re.IGNORECASE),
+    re.compile(r"\btransfer\b", re.IGNORECASE),
+    re.compile(r"\bwithdrawal\b", re.IGNORECASE),
+    re.compile(r"\bfee\b", re.IGNORECASE),
+    re.compile(r"\binterest\b", re.IGNORECASE),
+)
+
 
 @dataclass(frozen=True)
 class ImportedLotRow:
@@ -121,6 +162,31 @@ class SyncReport:
     removed: list[TaxLot] = field(default_factory=list)
     skipped_unconfigured_tickers: dict[str, int] = field(default_factory=dict)
     skipped_non_lot_rows: int = 0
+
+
+@dataclass(frozen=True)
+class ImportedActivityRow:
+    ticker: str
+    date: date
+    action: str
+
+
+@dataclass
+class ActivityParseResult:
+    detected_format: BrokerFormat
+    rows: list[ImportedActivityRow] = field(default_factory=list)
+    skipped_rows: int = 0
+
+
+@dataclass
+class ActivityImportReport:
+    detected_format: BrokerFormat
+    added: list[ActivityEntry] = field(default_factory=list)
+    duplicates: int = 0
+    removed: list[ActivityEntry] = field(default_factory=list)
+    skipped_unconfigured_tickers: dict[str, int] = field(default_factory=dict)
+    skipped_non_buy_rows: int = 0
+    filtered_older_rows: int = 0
 
 
 def _normalize_header(raw: str) -> str:
@@ -438,3 +504,269 @@ def apply_csv_import(
         skipped_non_lot_rows=parse_result.skipped_rows,
     )
     return new_lots, report
+
+
+def _is_buy_or_drip_action(action_text: str, desc_text: str = "") -> bool:
+    """Return True if a brokerage transaction action represents a buy or dividend reinvestment."""
+    action_clean = action_text.strip()
+    if not action_clean:
+        return False
+    for excl in _EXCLUDE_ACTION_PATTERNS:
+        if excl.search(action_clean):
+            return False
+    for pat in _BUY_ACTION_PATTERNS:
+        if pat.search(action_clean):
+            return True
+    # Some exports put "Reinvestment" or "Buy" only in Transaction Description
+    if desc_text:
+        for excl in _EXCLUDE_ACTION_PATTERNS:
+            if excl.search(desc_text):
+                return False
+        for pat in _BUY_ACTION_PATTERNS:
+            if pat.search(desc_text):
+                return True
+    return False
+
+
+def _detect_tx_broker_format(
+    headers: set[str],
+    preamble_rows: list[list[str]],
+    requested: BrokerFormat,
+) -> BrokerFormat:
+    if requested != BrokerFormat.AUTO:
+        return requested
+    joined_preamble = " ".join(" ".join(r) for r in preamble_rows).lower()
+    if "transaction type" in headers or "principal amount" in headers or "vanguard" in joined_preamble:
+        return BrokerFormat.VANGUARD
+    if "run date" in headers or "security description" in headers or "fidelity" in joined_preamble:
+        return BrokerFormat.FIDELITY
+    if "fees & comm" in headers or "schwab" in joined_preamble:
+        return BrokerFormat.SCHWAB
+    return BrokerFormat.AUTO
+
+
+def parse_activity_csv(
+    csv_path: Path,
+    broker_format: BrokerFormat = BrokerFormat.AUTO,
+) -> ActivityParseResult:
+    """Parse a Vanguard, Fidelity, or Schwab transaction history CSV for buy/DRIP events.
+
+    Automatically skips holdings summary sections (e.g., the top half of Vanguard's
+    `OfxDownload.csv`) and locates the transaction table containing Trade/Run Date,
+    Transaction Type/Action, and Symbol.
+    """
+    if not csv_path.exists():
+        raise ConfigError(f"CSV file not found: {csv_path}")
+
+    with csv_path.open("r", encoding="utf-8-sig", newline="") as handle:
+        all_rows = list(csv.reader(handle))
+
+    if not all_rows:
+        raise ConfigError(f"CSV file is empty: {csv_path}")
+
+    header_idx: int | None = None
+    col_date: int | None = None
+    col_action: int | None = None
+    col_desc: int | None = None
+    col_symbol: int | None = None
+    col_shares: int | None = None
+    normalized_headers: list[str] = []
+
+    for idx, row in enumerate(all_rows):
+        norm = [_normalize_header(c) for c in row]
+        d_col = _find_col(norm, _TX_DATE_HEADERS)
+        a_col = _find_col(norm, _TX_ACTION_HEADERS)
+        s_col = _find_col(norm, _SYMBOL_HEADERS)
+        if d_col is not None and a_col is not None and s_col is not None:
+            header_idx = idx
+            col_date = d_col
+            col_action = a_col
+            col_desc = _find_col(norm, _TX_DESC_HEADERS)
+            col_symbol = s_col
+            col_shares = _find_col(norm, _SHARES_HEADERS)
+            normalized_headers = norm
+            break
+
+    if header_idx is None or col_date is None or col_action is None or col_symbol is None:
+        raise ConfigError(
+            f"Could not locate transaction history header row in {csv_path}. "
+            "Expected columns for Date (e.g. Trade Date / Run Date / Date), "
+            "Action (e.g. Transaction Type / Action), and Symbol."
+        )
+
+    preamble = all_rows[:header_idx]
+    detected = _detect_tx_broker_format(set(normalized_headers), preamble, broker_format)
+
+    parsed_rows: list[ImportedActivityRow] = []
+    skipped = 0
+
+    for row in all_rows[header_idx + 1 :]:
+        if not any(cell.strip() for cell in row):
+            continue
+
+        def _cell(index: int | None) -> str:
+            if index is None or index >= len(row):
+                return ""
+            return row[index].strip()
+
+        raw_date = _cell(col_date)
+        # Handle Schwab dates like "11/15/2026 as of 11/14/2026"
+        raw_date = re.split(r"\s+as\s+of\s+", raw_date, maxsplit=1, flags=re.IGNORECASE)[0].strip()
+        event_date = _parse_date_value(raw_date)
+        if event_date is None:
+            skipped += 1
+            continue
+
+        action_text = _cell(col_action)
+        desc_text = _cell(col_desc)
+        if not _is_buy_or_drip_action(action_text, desc_text):
+            skipped += 1
+            continue
+
+        if col_shares is not None:
+            raw_shares = _cell(col_shares)
+            if raw_shares:
+                shares_num = _parse_number(raw_shares)
+                if shares_num is not None and shares_num <= 0.0:
+                    skipped += 1
+                    continue
+
+        raw_sym = _cell(col_symbol)
+        if not raw_sym:
+            skipped += 1
+            continue
+        ticker = re.split(r"[\s*]+", raw_sym)[0].upper()
+        if not ticker or ticker.lower() in _SKIP_ROW_MARKERS:
+            skipped += 1
+            continue
+
+        parsed_rows.append(
+            ImportedActivityRow(
+                ticker=ticker,
+                date=event_date,
+                action=action_text,
+            )
+        )
+
+    return ActivityParseResult(
+        detected_format=detected,
+        rows=parsed_rows,
+        skipped_rows=skipped,
+    )
+
+
+def _activity_fingerprint(entry: ActivityEntry) -> tuple[ActivityType, str, str, str, date]:
+    return (
+        entry.type,
+        entry.group,
+        entry.ticker.strip().upper(),
+        entry.account.strip().lower(),
+        entry.date,
+    )
+
+
+def apply_activity_import(
+    config: PortfolioConfig,
+    parse_result: ActivityParseResult,
+    account: str,
+    mode: ImportMode = ImportMode.APPEND,
+    days: int | None = None,
+    as_of_date: date | None = None,
+    strict: bool = False,
+) -> tuple[list[ActivityEntry], ActivityImportReport]:
+    """Import parsed buy/DRIP transactions into `config.activity_log` (pure; deduplicated)."""
+    group_map = _ticker_to_group_map(config)
+    normalized_account = account.strip()
+    account_key = normalized_account.lower()
+    cutoff_date: date | None = None
+    if days is not None:
+        ref_date = as_of_date or date.today()
+        cutoff_date = ref_date - timedelta(days=days)
+
+    mapped_entries: list[ActivityEntry] = []
+    unconfigured: dict[str, int] = {}
+    filtered_older = 0
+
+    for row in parse_result.rows:
+        if cutoff_date is not None and row.date < cutoff_date:
+            filtered_older += 1
+            continue
+        group_name = group_map.get(row.ticker)
+        if group_name is None:
+            unconfigured[row.ticker] = unconfigured.get(row.ticker, 0) + 1
+            continue
+        mapped_entries.append(
+            ActivityEntry(
+                type=ActivityType.BUY_OR_DRIP,
+                group=group_name,
+                ticker=row.ticker,
+                account=normalized_account,
+                date=row.date,
+            )
+        )
+
+    if strict and unconfigured:
+        missing = ", ".join(sorted(unconfigured))
+        raise ConfigError(
+            f"Unconfigured ticker(s) in CSV: {missing}. Add them to `groups` in portfolio.json or omit --strict."
+        )
+
+    # Deduplicate incoming rows within the CSV itself (e.g. Schwab Reinvest Dividend + Reinvest Shares on same date)
+    unique_incoming: list[ActivityEntry] = []
+    seen_incoming: set[tuple[ActivityType, str, str, str, date]] = set()
+    duplicates = 0
+    for entry in mapped_entries:
+        fp = _activity_fingerprint(entry)
+        if fp in seen_incoming:
+            duplicates += 1
+            continue
+        seen_incoming.add(fp)
+        unique_incoming.append(entry)
+
+    if mode == ImportMode.SYNC:
+        # Replace only `buy_or_drip` entries for this account; preserve all `loss_sale` and other accounts
+        untouched: list[ActivityEntry] = []
+        existing_in_scope: dict[tuple[ActivityType, str, str, str, date], ActivityEntry] = {}
+        for existing in config.activity_log:
+            if (
+                existing.type == ActivityType.BUY_OR_DRIP
+                and existing.account.strip().lower() == account_key
+            ):
+                existing_in_scope[_activity_fingerprint(existing)] = existing
+            else:
+                untouched.append(existing)
+
+        added: list[ActivityEntry] = []
+        kept: list[ActivityEntry] = []
+        for entry in unique_incoming:
+            fp = _activity_fingerprint(entry)
+            if fp in existing_in_scope:
+                kept.append(existing_in_scope.pop(fp))
+                duplicates += 1
+            else:
+                added.append(entry)
+        removed = list(existing_in_scope.values())
+        new_log = [*untouched, *kept, *added]
+    else:
+        existing_fps = {_activity_fingerprint(e) for e in config.activity_log}
+        added = []
+        for entry in unique_incoming:
+            fp = _activity_fingerprint(entry)
+            if fp in existing_fps:
+                duplicates += 1
+            else:
+                existing_fps.add(fp)
+                added.append(entry)
+        removed = []
+        new_log = [*config.activity_log, *added]
+
+    report = ActivityImportReport(
+        detected_format=parse_result.detected_format,
+        added=added,
+        duplicates=duplicates,
+        removed=removed,
+        skipped_unconfigured_tickers=unconfigured,
+        skipped_non_buy_rows=parse_result.skipped_rows,
+        filtered_older_rows=filtered_older,
+    )
+    return new_log, report

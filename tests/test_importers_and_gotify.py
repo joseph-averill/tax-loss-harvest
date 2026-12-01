@@ -8,7 +8,13 @@ from unittest.mock import MagicMock, patch
 import pytest
 
 from tlh.cli import run_cli
-from tlh.importers import BrokerFormat, ImportMode, SyncScope, parse_brokerage_csv
+from tlh.importers import (
+    BrokerFormat,
+    ImportMode,
+    SyncScope,
+    parse_activity_csv,
+    parse_brokerage_csv,
+)
 from tlh.notify import NotifyError, dispatch_alerts, send_gotify_alert
 from tlh.storage import ConfigError, load_portfolio
 
@@ -465,3 +471,251 @@ class TestBrokerageCsvImporters:
         )
         rc = run_cli(["import-csv", str(csv_path), "--config", str(config_path), "--strict"])
         assert rc == 1
+
+
+class TestActivityHistoryImporters:
+    def test_vanguard_ofx_two_section_ira_import_blocks_taxable_harvest(
+        self,
+        tmp_path: Path,
+        capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        config_path = tmp_path / "portfolio.json"
+        state_path = tmp_path / "state.json"
+        assert run_cli(["init", "--config", str(config_path)]) == 0
+        assert run_cli(["add-account", "vanguard_ira", "--type", "ira", "--config", str(config_path)]) == 0
+        # Taxable VXUS lot at a harvestable loss
+        assert (
+            run_cli(
+                [
+                    "add-lot",
+                    "--config",
+                    str(config_path),
+                    "--account",
+                    "taxable",
+                    "--ticker",
+                    "VXUS",
+                    "--group",
+                    "intl_total",
+                    "--date",
+                    "2026-04-15",
+                    "--shares",
+                    "150",
+                    "--cost-basis",
+                    "64.20",
+                ]
+            )
+            == 0
+        )
+
+        # Vanguard OfxDownload.csv format: Holdings table on top, Transactions table below
+        csv_path = tmp_path / "OfxDownload.csv"
+        csv_path.write_text(
+            "Account Number,Investment Name,Symbol,Shares,Share Price,Total Value\n"
+            "99999999,Vanguard Total Intl Stock Index Admiral,VTIAX,500.00,34.00,17000.00\n"
+            "\n"
+            "Account Number,Trade Date,Settlement Date,Transaction Type,Transaction Description,Investment Name,Symbol,Shares,Share Price,Principal Amount,Commissions and Fees,Net Amount,Accrued Interest,Account Type\n"
+            "99999999,2026-11-20,2026-11-20,Reinvestment,Dividend Reinvestment,Vanguard Total Intl Stock Index Admiral,VTIAX,3.2500,33.50,108.88,0.00,-108.88,0.00,IRA\n"
+            "99999999,2026-11-18,2026-11-18,Buy,Buy,Vanguard Total Stock Market Index Admiral,VTSAX,5.0000,140.00,700.00,0.00,-700.00,0.00,IRA\n"
+            "99999999,2026-11-15,2026-11-15,Dividend,Dividend,Vanguard Total Intl Stock Index Admiral,VTIAX,0.0000,0.00,108.88,0.00,108.88,0.00,IRA\n"
+            "99999999,2026-11-10,2026-11-10,Sell,Sell,Vanguard Total Intl Stock Index Admiral,VTIAX,-10.0000,34.00,-340.00,0.00,340.00,0.00,IRA\n"
+            "99999999,2026-11-05,2026-11-05,Sweep in,Sweep in,Vanguard Federal Money Market,VMFXX,100.0000,1.00,100.00,0.00,-100.00,0.00,IRA\n",
+            encoding="utf-8",
+        )
+
+        # Dry run first does not modify portfolio.json
+        assert (
+            run_cli(
+                [
+                    "import-activity",
+                    str(csv_path),
+                    "--account",
+                    "vanguard_ira",
+                    "--config",
+                    str(config_path),
+                    "--dry-run",
+                ]
+            )
+            == 0
+        )
+        assert load_portfolio(config_path).activity_log == []
+
+        # Real import
+        assert (
+            run_cli(
+                [
+                    "import-activity",
+                    str(csv_path),
+                    "--account",
+                    "vanguard_ira",
+                    "--config",
+                    str(config_path),
+                ]
+            )
+            == 0
+        )
+        cfg = load_portfolio(config_path)
+        assert len(cfg.activity_log) == 2
+        assert {(e.ticker, e.account, e.date.isoformat()) for e in cfg.activity_log} == {
+            ("VTIAX", "vanguard_ira", "2026-11-20"),
+            ("VTSAX", "vanguard_ira", "2026-11-18"),
+        }
+
+        # Re-importing the same CSV is idempotent (0 new entries added)
+        assert (
+            run_cli(
+                [
+                    "import-activity",
+                    str(csv_path),
+                    "--account",
+                    "vanguard_ira",
+                    "--config",
+                    str(config_path),
+                ]
+            )
+            == 0
+        )
+        assert len(load_portfolio(config_path).activity_log) == 2
+
+        # Now `tlh status` on 2026-11-30 blocks taxable VXUS because of the IRA VTIAX DRIP on 2026-11-20!
+        capsys.readouterr()
+        assert (
+            run_cli(
+                ["status", "--config", str(config_path), "--state", str(state_path), "--date", "2026-11-30"],
+                price_provider=FakePriceProvider({"VXUS": 58.0}),
+            )
+            == 0
+        )
+        status_out = capsys.readouterr().out
+        assert "WASH_BLOCKED" in status_out
+        assert "2026-12-21" in status_out
+
+    def test_fidelity_and_schwab_activity_parsers_and_days_filter(self, tmp_path: Path) -> None:
+        # Fidelity Accounts_History.csv
+        fid_csv = tmp_path / "Accounts_History.csv"
+        fid_csv.write_text(
+            "\ufeffRun Date,Account,Action,Symbol,Security Description,Quantity,Price ($),Amount ($)\n"
+            "11/22/2026,ROTH IRA,REINVESTMENT VANGUARD TOTAL INTL,VXUS,VANGUARD TOTAL INTL,1.5,60.00,-90.00\n"
+            "11/22/2026,ROTH IRA,DIVIDEND RECEIVED VANGUARD TOTAL INTL,VXUS,VANGUARD TOTAL INTL,,0.00,90.00\n"
+            "11/10/2026,ROTH IRA,YOU BOUGHT VTI,VTI,VANGUARD TOTAL STOCK,2.0,280.00,-560.00\n"
+            "11/01/2026,ROTH IRA,YOU SOLD VTI,VTI,VANGUARD TOTAL STOCK,-2.0,285.00,570.00\n",
+            encoding="utf-8",
+        )
+        fid_parsed = parse_activity_csv(fid_csv)
+        assert fid_parsed.detected_format == BrokerFormat.FIDELITY
+        assert [(r.ticker, r.date.isoformat()) for r in fid_parsed.rows] == [
+            ("VXUS", "2026-11-22"),
+            ("VTI", "2026-11-10"),
+        ]
+
+        # Schwab Transactions CSV with "as of" dates & paired Reinvest Dividend + Reinvest Shares
+        schwab_csv = tmp_path / "Schwab_Transactions.csv"
+        schwab_csv.write_text(
+            "\"Transactions for account IRA ...1234\"\n"
+            "\"Date\",\"Action\",\"Symbol\",\"Description\",\"Quantity\",\"Price\",\"Fees & Comm\",\"Amount\"\n"
+            "\"11/15/2026 as of 11/14/2026\",\"Reinvest Shares\",\"IXUS\",\"ISHARES CORE MSCI\",\"2\",\"$62.00\",\"\",\"-$124.00\"\n"
+            "\"11/15/2026 as of 11/14/2026\",\"Reinvest Dividend\",\"IXUS\",\"ISHARES CORE MSCI\",\"\",\"\",\"\",\"$124.00\"\n"
+            "\"06/01/2026\",\"Buy\",\"VTI\",\"VANGUARD TOTAL STOCK\",\"3\",\"$275.00\",\"\",\"-$825.00\"\n",
+            encoding="utf-8",
+        )
+        schwab_parsed = parse_activity_csv(schwab_csv)
+        assert schwab_parsed.detected_format == BrokerFormat.SCHWAB
+        assert len(schwab_parsed.rows) == 3
+
+        # Import with --days 45 keeps only 2026-11-15 IXUS (deduplicated to 1 entry) and drops 2026-06-01 VTI
+        config_path = tmp_path / "portfolio.json"
+        assert run_cli(["init", "--config", str(config_path)]) == 0
+        assert (
+            run_cli(
+                [
+                    "import-activity",
+                    str(schwab_csv),
+                    "--account",
+                    "ira",
+                    "--config",
+                    str(config_path),
+                    "--days",
+                    "45",
+                    "--date",
+                    "2026-11-30",
+                ]
+            )
+            == 0
+        )
+        cfg = load_portfolio(config_path)
+        assert len(cfg.activity_log) == 1
+        assert cfg.activity_log[0].ticker == "IXUS"
+        assert cfg.activity_log[0].date.isoformat() == "2026-11-15"
+
+    def test_activity_sync_mode_preserves_loss_sales_and_other_accounts(self, tmp_path: Path) -> None:
+        config_path = tmp_path / "portfolio.json"
+        assert run_cli(["init", "--config", str(config_path)]) == 0
+        # Seed a taxable loss_sale and an old IRA buy_or_drip
+        assert (
+            run_cli(
+                [
+                    "log-activity",
+                    "--config",
+                    str(config_path),
+                    "--type",
+                    "loss_sale",
+                    "--group",
+                    "intl_total",
+                    "--ticker",
+                    "VXUS",
+                    "--account",
+                    "taxable",
+                    "--date",
+                    "2026-11-10",
+                ]
+            )
+            == 0
+        )
+        assert (
+            run_cli(
+                [
+                    "log-activity",
+                    "--config",
+                    str(config_path),
+                    "--type",
+                    "buy_or_drip",
+                    "--group",
+                    "intl_total",
+                    "--ticker",
+                    "VTIAX",
+                    "--account",
+                    "ira",
+                    "--date",
+                    "2026-08-01",
+                ]
+            )
+            == 0
+        )
+
+        # Sync IRA with a new CSV containing only a 2026-11-25 VTI buy
+        csv_path = tmp_path / "ira_tx.csv"
+        csv_path.write_text(
+            "Trade Date,Transaction Type,Symbol,Shares\n"
+            "2026-11-25,Buy,VTI,4\n",
+            encoding="utf-8",
+        )
+        assert (
+            run_cli(
+                [
+                    "import-activity",
+                    str(csv_path),
+                    "--account",
+                    "ira",
+                    "--mode",
+                    "sync",
+                    "--config",
+                    str(config_path),
+                ]
+            )
+            == 0
+        )
+        cfg = load_portfolio(config_path)
+        # Old IRA buy_or_drip removed, new IRA buy added, taxable loss_sale preserved!
+        assert [(e.type.value, e.account, e.ticker, e.date.isoformat()) for e in cfg.activity_log] == [
+            ("loss_sale", "taxable", "VXUS", "2026-11-10"),
+            ("buy_or_drip", "ira", "VTI", "2026-11-25"),
+        ]

@@ -11,6 +11,7 @@ from pathlib import Path
 from tlh.display import (
     get_console,
     render_active_wash_windows,
+    render_activity_import_report,
     render_aggregate_report,
     render_import_report,
     render_lot_report,
@@ -28,7 +29,9 @@ from tlh.importers import (
     BrokerFormat,
     ImportMode,
     SyncScope,
+    apply_activity_import,
     apply_csv_import,
+    parse_activity_csv,
     parse_brokerage_csv,
 )
 from tlh.models import (
@@ -463,6 +466,51 @@ def _cmd_import_csv(args: argparse.Namespace) -> int:
     return 0
 
 
+def _cmd_import_activity(args: argparse.Namespace) -> int:
+    con = get_console()
+    config_path = Path(args.config).expanduser() if args.config else get_default_config_path()
+    csv_path = Path(args.csv_file).expanduser()
+
+    if args.days is not None and args.days < 0:
+        raise ConfigError("--days must be >= 0")
+
+    config = load_portfolio(config_path)
+    account = _validate_account_name(config, args.account)
+    as_of_date = _parse_cli_date(args.date)
+    parsed = parse_activity_csv(
+        csv_path=csv_path,
+        broker_format=BrokerFormat(args.format),
+    )
+    new_log, report = apply_activity_import(
+        config=config,
+        parse_result=parsed,
+        account=account,
+        mode=ImportMode(args.mode),
+        days=args.days,
+        as_of_date=as_of_date,
+        strict=args.strict,
+    )
+
+    render_activity_import_report(
+        report=report,
+        mode=args.mode,
+        account=account,
+        dry_run=args.dry_run,
+        console=con,
+    )
+
+    if args.dry_run:
+        con.print("[yellow](Dry run: portfolio.json was not modified.)[/yellow]")
+        return 0
+
+    config.activity_log = new_log
+    save_portfolio(config, config_path)
+    con.print(
+        f"[bold green]Saved {len(config.activity_log)} total activity entry/entries[/bold green] to {config_path}."
+    )
+    return 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="tlh",
@@ -562,6 +610,31 @@ def build_parser() -> argparse.ArgumentParser:
     p_import.add_argument("--strict", action="store_true", help="Fail if CSV contains tickers not in portfolio groups")
     p_import.add_argument("--dry-run", action="store_true", help="Preview lot diff without modifying portfolio.json")
 
+    # import-activity
+    p_imp_act = subparsers.add_parser(
+        "import-activity",
+        help="Import buy/DRIP transactions from an IRA/401k/brokerage Transaction History CSV into activity_log",
+    )
+    p_imp_act.add_argument("csv_file", help="Path to downloaded brokerage Transaction History CSV")
+    p_imp_act.add_argument("--account", required=True, help="Account name defined in portfolio.json (e.g. vanguard_ira)")
+    p_imp_act.add_argument("--config", help="Path to portfolio.json")
+    p_imp_act.add_argument(
+        "--format",
+        default=BrokerFormat.AUTO.value,
+        choices=[f.value for f in BrokerFormat],
+        help="Brokerage CSV format (default: auto)",
+    )
+    p_imp_act.add_argument(
+        "--mode",
+        default=ImportMode.APPEND.value,
+        choices=[m.value for m in ImportMode],
+        help="append adds new deduplicated buy/DRIP dates (default); sync replaces buy_or_drip entries for this account",
+    )
+    p_imp_act.add_argument("--days", type=int, help="Only import transactions within the last N days")
+    p_imp_act.add_argument("--date", help="Reference date YYYY-MM-DD for --days filter (default: today)")
+    p_imp_act.add_argument("--strict", action="store_true", help="Fail if CSV contains tickers not in portfolio groups")
+    p_imp_act.add_argument("--dry-run", action="store_true", help="Preview imported buy/DRIP dates without modifying portfolio.json")
+
     # add-account
     p_acct = subparsers.add_parser("add-account", help="Register a named account with its tax type in portfolio.json")
     p_acct.add_argument("name", help="Account name (e.g. fidelity_taxable, schwab_joint, work_401k, vanguard_ira)")
@@ -607,6 +680,8 @@ def run_cli(
             return _cmd_harvest(args)
         if args.command == "import-csv":
             return _cmd_import_csv(args)
+        if args.command == "import-activity":
+            return _cmd_import_activity(args)
         if args.command == "add-account":
             return _cmd_add_account(args)
         if args.command == "test-notify":

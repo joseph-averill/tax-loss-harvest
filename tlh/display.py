@@ -11,7 +11,7 @@ from rich.panel import Panel
 from rich.table import Table
 from rich.text import Text
 
-from tlh.importers import SyncReport
+from tlh.importers import ActivityImportReport, SyncReport
 from tlh.models import ActiveWashWindow, AggregateEvaluation, HoldingPeriod, LotEvaluation, LotStatus
 
 _STATUS_STYLES: dict[LotStatus, str] = {
@@ -369,6 +369,51 @@ def render_import_report(
             body.append(
                 f"\n- {lot.id}: {lot.shares:g} {lot.ticker} ({lot.purchase_date.isoformat()}) "
                 f"@ ${lot.cost_basis_per_share:,.4f}",
+                style="red",
+            )
+
+    border = "yellow" if dry_run else "green"
+    con.print(Panel(body, title=header, title_align="left", border_style=border, box=box.ROUNDED))
+
+
+def render_activity_import_report(
+    report: ActivityImportReport,
+    mode: str,
+    account: str,
+    dry_run: bool,
+    console: Console | None = None,
+) -> None:
+    """Render a brokerage transaction history CSV import summary for activity_log."""
+    con = console or get_console()
+    header = (
+        f"Activity CSV Import ({report.detected_format.value}, mode={mode}, account={account})"
+    )
+
+    body = Text()
+    body.append(f"Added:      {len(report.added)}\n", style="bold green" if report.added else "dim")
+    body.append(f"Duplicates: {report.duplicates}\n", style="cyan" if report.duplicates else "dim")
+    body.append(f"Removed:    {len(report.removed)}", style="bold red" if report.removed else "dim")
+
+    if report.skipped_non_buy_rows:
+        body.append(f"\nSkipped non-buy rows: {report.skipped_non_buy_rows}", style="dim")
+    if report.filtered_older_rows:
+        body.append(f"\nFiltered older rows (--days): {report.filtered_older_rows}", style="dim")
+    if report.skipped_unconfigured_tickers:
+        summary = ", ".join(
+            f"{t} ({count})" for t, count in sorted(report.skipped_unconfigured_tickers.items())
+        )
+        body.append(f"\nSkipped unconfigured tickers: {summary}", style="yellow")
+
+    if report.added or report.removed:
+        body.append("\n")
+        for entry in sorted(report.added, key=lambda e: (e.date, e.ticker)):
+            body.append(
+                f"\n+ {entry.date.isoformat()}  {entry.ticker}  ({entry.account}, {entry.group})",
+                style="green",
+            )
+        for entry in sorted(report.removed, key=lambda e: (e.date, e.ticker)):
+            body.append(
+                f"\n- {entry.date.isoformat()}  {entry.ticker}  ({entry.account}, {entry.group})",
                 style="red",
             )
 
