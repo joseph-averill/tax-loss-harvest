@@ -11,6 +11,7 @@ A lightweight, local-first Python CLI tool (`tlh`) that monitors ETF tax lots (m
 - **Cross-account wash-sale protection:** Blocks harvesting if any identical ticker was purchased or DRIP'd within ±30 calendar days across **any** account (taxable, IRA, Roth IRA, 401(k), HSA) via either `lots` or `activity_log`.
 - **Smart partner selection:** Picks the first safe replacement ETF partner, skipping tickers sold at a loss within the past 30 days, and supports multi-hop partner cycling (e.g., `VXUS → IXUS → VEU / VXUS`).
 - **Noise-free notifications:** Requires both dollar and percentage loss thresholds by default (`threshold_mode: "both"`), enforces alert cooldowns, and re-alerts immediately on deeper drops.
+- **Clean terminal output:** Styled [`rich`](https://github.com/Textualize/rich) tables, color-coded status badges, wash-sale panels, and CSV diffs interactively — automatically falling back to plain text in `cron`/`launchd` logs.
 
 ## Installation
 

@@ -183,6 +183,8 @@ def dispatch_alerts(
     use_ntfy = is_ntfy_configured(config)
 
     if dry_run:
+        from tlh.display import render_dry_run_notification
+
         targets: list[str] = []
         if use_gotify:
             gotify = resolve_gotify_config(config)
@@ -192,11 +194,7 @@ def dispatch_alerts(
         if not targets:
             targets.append("<none configured — configure Gotify or ntfy.sh>")
 
-        print("\n--- DRY RUN: Push notification (not sent) ---")
-        print(f"Targets: {', '.join(targets)}")
-        print(f"Title:   {title}")
-        print(body)
-        print("--- END DRY RUN ---")
+        render_dry_run_notification(targets=targets, title=title, body=body)
         return []
 
     if not use_gotify and not use_ntfy:

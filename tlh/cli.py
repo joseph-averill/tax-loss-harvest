@@ -8,6 +8,12 @@ from collections.abc import Sequence
 from datetime import date
 from pathlib import Path
 
+from tlh.display import (
+    get_console,
+    render_active_wash_windows,
+    render_import_report,
+    render_lot_report,
+)
 from tlh.engine import (
     apply_state_updates,
     evaluate_portfolio,
@@ -23,8 +29,6 @@ from tlh.importers import (
 from tlh.models import (
     ActivityEntry,
     ActivityType,
-    HoldingPeriod,
-    LotEvaluation,
     LotStatus,
     TaxLot,
 )
@@ -52,73 +56,18 @@ def _parse_cli_date(value: str | None) -> date:
         raise SystemExit(f"Invalid --date {value!r}; expected YYYY-MM-DD") from exc
 
 
-def _render_table(evaluations: list[LotEvaluation]) -> str:
-    if not evaluations:
-        return "No lots configured."
-
-    headers = ["ID", "Acct", "Ticker", "Shares", "Basis", "Price", "Unrealized P&L", "Term", "Status", "Details"]
-    rows: list[list[str]] = []
-
-    for ev in evaluations:
-        lot = ev.lot
-        price_str = f"${ev.current_price:,.2f}" if ev.current_price is not None else "n/a"
-        if ev.unrealized_pnl is not None:
-            sign = "+" if ev.unrealized_pnl >= 0 else "-"
-            pct = (ev.unrealized_pnl / lot.cost_basis_total) * 100.0
-            pnl_str = f"{sign}${abs(ev.unrealized_pnl):,.2f} ({pct:+.1f}%)"
-        else:
-            pnl_str = "n/a"
-
-        term_str = (
-            "LT"
-            if ev.holding_period == HoldingPeriod.LONG_TERM
-            else ("ST" if ev.holding_period == HoldingPeriod.SHORT_TERM else "-")
-        )
-
-        if ev.status == LotStatus.ALERTABLE:
-            detail = f"Buy {ev.recommended_partner} (avoid {lot.ticker} until {ev.quiet_period_end_date})"
-        elif ev.status == LotStatus.COOLDOWN:
-            detail = f"Partner {ev.recommended_partner}; {ev.reason}"
-        else:
-            detail = ev.reason
-
-        rows.append(
-            [
-                lot.id,
-                lot.account,
-                lot.ticker,
-                f"{lot.shares:g}",
-                f"${lot.cost_basis_per_share:,.2f}",
-                price_str,
-                pnl_str,
-                term_str,
-                ev.status.value,
-                detail,
-            ]
-        )
-
-    widths = [max(len(headers[i]), *(len(row[i]) for row in rows)) for i in range(len(headers))]
-    sep = "  "
-    header_line = sep.join(headers[i].ljust(widths[i]) for i in range(len(headers)))
-    rule_line = sep.join("-" * widths[i] for i in range(len(headers)))
-    body_lines = [
-        sep.join(row[i].ljust(widths[i]) for i in range(len(headers)))
-        for row in rows
-    ]
-    return "\n".join([header_line, rule_line, *body_lines])
-
-
 def _cmd_init(args: argparse.Namespace) -> int:
+    con = get_console()
     config_path = Path(args.config).expanduser() if args.config else get_default_config_path()
     try:
         created = init_portfolio_file(config_path, force=args.force)
     except FileExistsError as exc:
-        print(f"Error: {exc}", file=sys.stderr)
+        get_console(stderr=True).print(f"[bold red]Error:[/bold red] {exc}")
         return 1
-    print(f"Created starter portfolio config at {created}")
-    print(
-        "Next steps: configure Gotify (TLH_GOTIFY_URL/TLH_GOTIFY_TOKEN) or ntfy_topic, "
-        "edit groups/lots (or run `tlh import-csv`), then run `tlh check --dry-run`."
+    con.print(f"[bold green]Created starter portfolio config at[/bold green] {created}")
+    con.print(
+        "[dim]Next steps:[/dim] configure Gotify (TLH_GOTIFY_URL/TLH_GOTIFY_TOKEN) or ntfy_topic, "
+        "edit groups/lots (or run [bold]tlh import-csv[/bold]), then run [bold]tlh check --dry-run[/bold]."
     )
     return 0
 
@@ -128,6 +77,7 @@ def _cmd_check_or_status(
     is_status_only: bool,
     price_provider: PriceProvider,
 ) -> int:
+    con = get_console()
     config_path = Path(args.config).expanduser() if args.config else get_default_config_path()
     state_path = Path(args.state).expanduser() if args.state else get_default_state_path()
     as_of_date = _parse_cli_date(args.date)
@@ -139,17 +89,11 @@ def _cmd_check_or_status(
     prices = price_provider.get_latest_closes(tickers) if tickers else {}
 
     evaluations = evaluate_portfolio(config, prices, state, as_of_date)
-    print(f"TLH Report ({as_of_date.isoformat()})\n")
-    print(_render_table(evaluations))
+    render_lot_report(evaluations, as_of_date, console=con)
 
     if is_status_only:
         windows = get_active_wash_windows(config, as_of_date)
-        print("\nActive 30-day wash-sale windows:")
-        if not windows:
-            print("  None")
-        else:
-            for w in windows:
-                print(f"  - [{w.source}] {w.ticker} ({w.account}) on {w.event_date.isoformat()}: {w.detail}")
+        render_active_wash_windows(windows, console=con)
         return 0
 
     alertable = [ev for ev in evaluations if ev.status == LotStatus.ALERTABLE]
@@ -162,15 +106,17 @@ def _cmd_check_or_status(
             dry_run=args.dry_run,
         )
         if providers:
-            print(f"\nSent alert for {len(alertable)} lot(s) via: {', '.join(providers)}.")
+            con.print(
+                f"[bold green]Sent alert for {len(alertable)} lot(s) via:[/bold green] {', '.join(providers)}."
+            )
     else:
-        print("\nNo new harvest alerts triggered.")
+        con.print("[dim]No new harvest alerts triggered.[/dim]")
 
     if not args.dry_run:
         next_state = apply_state_updates(state, evaluations, as_of_date)
         save_state(next_state, state_path)
     else:
-        print("(Dry run: state.json was not modified.)")
+        con.print("[yellow](Dry run: state.json was not modified.)[/yellow]")
 
     return 0
 
@@ -329,6 +275,7 @@ def _cmd_harvest(args: argparse.Namespace) -> int:
 
 
 def _cmd_import_csv(args: argparse.Namespace) -> int:
+    con = get_console()
     config_path = Path(args.config).expanduser() if args.config else get_default_config_path()
     csv_path = Path(args.csv_file).expanduser()
 
@@ -348,39 +295,21 @@ def _cmd_import_csv(args: argparse.Namespace) -> int:
         strict=args.strict,
     )
 
-    print(
-        f"CSV Import ({report.detected_format.value}, mode={args.mode}, "
-        f"scope={report.effective_scope.value}, account={args.account}):"
+    render_import_report(
+        report=report,
+        mode=args.mode,
+        account=args.account,
+        dry_run=args.dry_run,
+        console=con,
     )
-    print(f"  Added:     {len(report.added)}")
-    print(f"  Unchanged: {len(report.kept)}")
-    print(f"  Removed:   {len(report.removed)}")
-    if report.skipped_non_lot_rows:
-        print(f"  Skipped non-lot/summary rows: {report.skipped_non_lot_rows}")
-    if report.skipped_unconfigured_tickers:
-        summary = ", ".join(
-            f"{t} ({count})" for t, count in sorted(report.skipped_unconfigured_tickers.items())
-        )
-        print(f"  Skipped unconfigured tickers: {summary}")
-
-    for lot in report.added:
-        print(
-            f"  + {lot.id}: {lot.shares:g} {lot.ticker} ({lot.purchase_date.isoformat()}) "
-            f"@ ${lot.cost_basis_per_share:,.4f}"
-        )
-    for lot in report.removed:
-        print(
-            f"  - {lot.id}: {lot.shares:g} {lot.ticker} ({lot.purchase_date.isoformat()}) "
-            f"@ ${lot.cost_basis_per_share:,.4f}"
-        )
 
     if args.dry_run:
-        print("\n(Dry run: portfolio.json was not modified.)")
+        con.print("[yellow](Dry run: portfolio.json was not modified.)[/yellow]")
         return 0
 
     config.lots = new_lots
     save_portfolio(config, config_path)
-    print(f"\nSaved {len(config.lots)} total lot(s) to {config_path}.")
+    con.print(f"[bold green]Saved {len(config.lots)} total lot(s)[/bold green] to {config_path}.")
     return 0
 
 
@@ -504,7 +433,7 @@ def run_cli(
         parser.error(f"Unknown command: {args.command}")
         return 2
     except (ConfigError, NotifyError) as exc:
-        print(f"Error: {exc}", file=sys.stderr)
+        get_console(stderr=True).print(f"[bold red]Error:[/bold red] {exc}")
         return 1
 
 

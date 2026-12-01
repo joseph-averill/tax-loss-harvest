@@ -1,0 +1,274 @@
+"""Rich terminal rendering for TLH tables, wash-sale panels, import diffs, and dry-run alerts."""
+
+from __future__ import annotations
+
+import sys
+from datetime import date
+
+from rich import box
+from rich.console import Console
+from rich.panel import Panel
+from rich.table import Table
+from rich.text import Text
+
+from tlh.importers import SyncReport
+from tlh.models import ActiveWashWindow, HoldingPeriod, LotEvaluation, LotStatus
+
+_STATUS_STYLES: dict[LotStatus, str] = {
+    LotStatus.ALERTABLE: "bold green",
+    LotStatus.WASH_BLOCKED: "bold red",
+    LotStatus.COOLDOWN: "yellow",
+    LotStatus.BELOW_THRESHOLD: "dim",
+    LotStatus.BLOCKER_ONLY: "cyan",
+    LotStatus.PRICE_UNAVAILABLE: "magenta",
+}
+
+_WIDE_THRESHOLD = 115
+
+
+def get_console(stderr: bool = False) -> Console:
+    """Create a Rich Console that uses clean wide output in non-TTY/cron environments."""
+    stream = sys.stderr if stderr else sys.stdout
+    width = None if stream.isatty() else 160
+    return Console(stderr=stderr, width=width)
+
+
+def _pnl_style(ev: LotEvaluation) -> str:
+    if ev.unrealized_pnl is None:
+        return "dim"
+    if ev.unrealized_pnl >= 0:
+        return "green"
+    if ev.status == LotStatus.ALERTABLE:
+        return "bold red"
+    return "red"
+
+
+def _format_pnl_text(ev: LotEvaluation, multiline: bool = False) -> Text:
+    if ev.unrealized_pnl is None:
+        return Text("n/a", style="dim")
+    sign = "+" if ev.unrealized_pnl >= 0 else "-"
+    pct = (ev.unrealized_pnl / ev.lot.cost_basis_total) * 100.0
+    sep = "\n" if multiline else " "
+    label = f"{sign}${abs(ev.unrealized_pnl):,.2f}{sep}({pct:+.1f}%)"
+    return Text(label, style=_pnl_style(ev))
+
+
+def _format_details(ev: LotEvaluation) -> str:
+    if ev.status == LotStatus.ALERTABLE:
+        return f"Buy {ev.recommended_partner} (avoid {ev.lot.ticker} until {ev.quiet_period_end_date})"
+    if ev.status == LotStatus.COOLDOWN:
+        return f"Partner {ev.recommended_partner}; {ev.reason}"
+    return ev.reason
+
+
+def _format_term(ev: LotEvaluation) -> str:
+    if ev.holding_period == HoldingPeriod.LONG_TERM:
+        return "LT"
+    if ev.holding_period == HoldingPeriod.SHORT_TERM:
+        return "ST"
+    return "-"
+
+
+def render_lot_report(
+    evaluations: list[LotEvaluation],
+    as_of_date: date,
+    console: Console | None = None,
+) -> None:
+    """Render the evaluated portfolio lots as a responsive Rich table."""
+    con = console or get_console()
+    title = f"TLH Report ({as_of_date.isoformat()})"
+    if not evaluations:
+        con.print(Panel("No lots configured.", title=title, box=box.ROUNDED))
+        return
+
+    if con.width >= _WIDE_THRESHOLD:
+        table = Table(
+            title=title,
+            title_style="bold",
+            box=box.ROUNDED,
+            header_style="bold cyan",
+            expand=False,
+        )
+        table.add_column("ID", style="bold", no_wrap=True)
+        table.add_column("Acct", no_wrap=True)
+        table.add_column("Ticker", style="bold", no_wrap=True)
+        table.add_column("Shares", justify="right", no_wrap=True)
+        table.add_column("Basis", justify="right", no_wrap=True)
+        table.add_column("Price", justify="right", no_wrap=True)
+        table.add_column("Unrealized P&L", justify="right", no_wrap=True)
+        table.add_column("Term", justify="center", no_wrap=True)
+        table.add_column("Status", no_wrap=True)
+        table.add_column("Details", overflow="fold")
+
+        for ev in evaluations:
+            lot = ev.lot
+            price_str = f"${ev.current_price:,.2f}" if ev.current_price is not None else "n/a"
+            status_text = Text(ev.status.value, style=_STATUS_STYLES.get(ev.status, ""))
+            table.add_row(
+                lot.id,
+                lot.account,
+                lot.ticker,
+                f"{lot.shares:g}",
+                f"${lot.cost_basis_per_share:,.2f}",
+                price_str,
+                _format_pnl_text(ev, multiline=False),
+                _format_term(ev),
+                status_text,
+                _format_details(ev),
+            )
+    else:
+        # Compact multi-line layout for narrow (~80-col) terminals so nothing is truncated
+        table = Table(
+            title=title,
+            title_style="bold",
+            box=box.ROUNDED,
+            header_style="bold cyan",
+            show_lines=True,
+            expand=True,
+        )
+        table.add_column("Lot", no_wrap=True)
+        table.add_column("Position", justify="right", no_wrap=True)
+        table.add_column("P&L", justify="right", no_wrap=True)
+        table.add_column("Status", no_wrap=True)
+        table.add_column("Details", overflow="fold")
+
+        for ev in evaluations:
+            lot = ev.lot
+            lot_cell = Text()
+            lot_cell.append(f"{lot.ticker}", style="bold")
+            lot_cell.append(f" ({_format_term(ev)})\n", style="dim")
+            lot_cell.append(f"{lot.id} · {lot.account}", style="dim")
+
+            price_str = f"${ev.current_price:,.2f}" if ev.current_price is not None else "n/a"
+            pos_cell = f"{lot.shares:g} sh\n${lot.cost_basis_per_share:,.2f}→{price_str}"
+
+            status_text = Text(ev.status.value, style=_STATUS_STYLES.get(ev.status, ""))
+            table.add_row(
+                lot_cell,
+                pos_cell,
+                _format_pnl_text(ev, multiline=True),
+                status_text,
+                _format_details(ev),
+            )
+
+    con.print(table)
+
+    alertable = [ev for ev in evaluations if ev.status == LotStatus.ALERTABLE]
+    blocked = [ev for ev in evaluations if ev.status == LotStatus.WASH_BLOCKED]
+    cooldown = [ev for ev in evaluations if ev.status == LotStatus.COOLDOWN]
+
+    summary = Text()
+    summary.append("Summary: ", style="bold")
+    summary.append(f"{len(alertable)} alertable", style="bold green" if alertable else "dim")
+    if alertable:
+        total_loss = sum(ev.loss_dollars for ev in alertable)
+        summary.append(f" (-${total_loss:,.2f})", style="bold red")
+    summary.append("  |  ", style="dim")
+    summary.append(f"{len(blocked)} wash-blocked", style="bold red" if blocked else "dim")
+    summary.append("  |  ", style="dim")
+    summary.append(f"{len(cooldown)} cooldown", style="yellow" if cooldown else "dim")
+    con.print(summary)
+
+
+def render_active_wash_windows(
+    windows: list[ActiveWashWindow],
+    console: Console | None = None,
+) -> None:
+    """Render active ±30-day wash-sale windows inside a styled Rich panel."""
+    con = console or get_console()
+    title = "Active 30-day wash-sale windows:"
+    if not windows:
+        con.print(Panel(Text("None", style="dim"), title=title, title_align="left", box=box.ROUNDED))
+        return
+
+    table = Table(box=box.SIMPLE, show_header=True, header_style="bold yellow", pad_edge=False)
+    table.add_column("Source", style="yellow", no_wrap=True)
+    table.add_column("Ticker", style="bold", no_wrap=True)
+    table.add_column("Account", no_wrap=True)
+    table.add_column("Date", no_wrap=True)
+    table.add_column("Safe On", style="green", no_wrap=True)
+    table.add_column("Rule", overflow="fold")
+
+    for w in windows:
+        table.add_row(
+            w.source,
+            w.ticker,
+            w.account,
+            w.event_date.isoformat(),
+            w.safe_on_date.isoformat(),
+            w.detail,
+        )
+
+    con.print(Panel(table, title=title, title_align="left", border_style="yellow", box=box.ROUNDED))
+
+
+def render_dry_run_notification(
+    targets: list[str],
+    title: str,
+    body: str,
+    console: Console | None = None,
+) -> None:
+    """Render a dry-run push notification preview in a styled panel."""
+    con = console or get_console()
+    content = Text()
+    content.append("Targets: ", style="bold")
+    content.append(", ".join(targets) + "\n", style="cyan")
+    content.append("Title:   ", style="bold")
+    content.append(title + "\n\n", style="bold white")
+    content.append(body)
+
+    con.print(
+        Panel(
+            content,
+            title="DRY RUN: Push notification (not sent)",
+            title_align="left",
+            border_style="yellow",
+            box=box.ROUNDED,
+        )
+    )
+
+
+def render_import_report(
+    report: SyncReport,
+    mode: str,
+    account: str,
+    dry_run: bool,
+    console: Console | None = None,
+) -> None:
+    """Render a brokerage CSV import summary and lot diff."""
+    con = console or get_console()
+    header = (
+        f"CSV Import ({report.detected_format.value}, mode={mode}, "
+        f"scope={report.effective_scope.value}, account={account})"
+    )
+
+    body = Text()
+    body.append(f"Added:     {len(report.added)}\n", style="bold green" if report.added else "dim")
+    body.append(f"Unchanged: {len(report.kept)}\n", style="cyan" if report.kept else "dim")
+    body.append(f"Removed:   {len(report.removed)}", style="bold red" if report.removed else "dim")
+
+    if report.skipped_non_lot_rows:
+        body.append(f"\nSkipped non-lot/summary rows: {report.skipped_non_lot_rows}", style="dim")
+    if report.skipped_unconfigured_tickers:
+        summary = ", ".join(
+            f"{t} ({count})" for t, count in sorted(report.skipped_unconfigured_tickers.items())
+        )
+        body.append(f"\nSkipped unconfigured tickers: {summary}", style="yellow")
+
+    if report.added or report.removed:
+        body.append("\n")
+        for lot in report.added:
+            body.append(
+                f"\n+ {lot.id}: {lot.shares:g} {lot.ticker} ({lot.purchase_date.isoformat()}) "
+                f"@ ${lot.cost_basis_per_share:,.4f}",
+                style="green",
+            )
+        for lot in report.removed:
+            body.append(
+                f"\n- {lot.id}: {lot.shares:g} {lot.ticker} ({lot.purchase_date.isoformat()}) "
+                f"@ ${lot.cost_basis_per_share:,.4f}",
+                style="red",
+            )
+
+    border = "yellow" if dry_run else "green"
+    con.print(Panel(body, title=header, title_align="left", border_style=border, box=box.ROUNDED))
