@@ -459,3 +459,18 @@ class TestAggregateSmallLots:
         next_state = apply_state_updates(state, evals, date(2026, 11, 2))
         assert "lot_01" not in next_state.alerts
         assert "lot_02" in next_state.alerts
+
+    def test_aggregate_excludes_gain_and_breakeven_lots(self) -> None:
+        lots = [
+            TaxLot("lot_loss_1", "taxable", "VXUS", "intl_total", date(2026, 8, 1), 30.0, 100.0),
+            TaxLot("lot_loss_2", "taxable", "VXUS", "intl_total", date(2026, 8, 15), 30.0, 100.0),
+            TaxLot("lot_even", "taxable", "VXUS", "intl_total", date(2026, 7, 1), 20.0, 90.0),
+            TaxLot("lot_gain", "taxable", "VXUS", "intl_total", date(2026, 6, 1), 50.0, 80.0),
+        ]
+        cfg = _base_config(lots)
+        evals = evaluate_portfolio(cfg, {"VXUS": 90.0}, State(), date(2026, 11, 30))
+        aggs = evaluate_aggregates(cfg, evals, State(), date(2026, 11, 30))
+        assert len(aggs) == 1
+        assert [lot.id for lot in aggs[0].lots] == ["lot_loss_1", "lot_loss_2"]
+        assert aggs[0].total_shares == pytest.approx(60.0)
+        assert aggs[0].loss_dollars == pytest.approx(600.0)
