@@ -98,9 +98,9 @@ Create `~/Library/LaunchAgents/com.local.tlh.plist`:
     <dict><key>Weekday</key><integer>5</integer><key>Hour</key><integer>16</integer><key>Minute</key><integer>45</integer></dict>
   </array>
   <key>StandardOutPath</key>
-  <string>/tmp/tlh.out.log</string>
+  <string>/path/to/home/.config/tlh/tlh.out.log</string>
   <key>StandardErrorPath</key>
-  <string>/tmp/tlh.err.log</string>
+  <string>/path/to/home/.config/tlh/tlh.err.log</string>
 </dict>
 </plist>
 ```

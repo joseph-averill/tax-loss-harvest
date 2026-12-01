@@ -739,3 +739,68 @@ class TestActivityHistoryImporters:
             ("VXUS", "2026-11-20"),
             ("VTI", "2026-11-18"),
         ]
+
+
+class TestNotificationSecurity:
+    def test_ntfy_redacts_secret_topic_in_errors_and_dry_run_and_validates_scheme(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        import requests
+
+        from tlh.notify import send_ntfy_alert
+
+        secret = "super-secret-ntfy-topic-98765"
+        with patch(
+            "tlh.notify.requests.post",
+            side_effect=requests.ConnectionError(f"Failed connecting to https://ntfy.sh/{secret}"),
+        ):
+            with pytest.raises(NotifyError) as exc_info:
+                send_ntfy_alert(
+                    server="https://ntfy.sh",
+                    topic=secret,
+                    title="Alert",
+                    body="Body",
+                    dry_run=False,
+                )
+        assert secret not in str(exc_info.value)
+        assert "<redacted>" in str(exc_info.value)
+
+        # Dry-run dispatch should not print the raw secret topic
+        config_path = tmp_path / "portfolio.json"
+        assert run_cli(["init", "--config", str(config_path)]) == 0
+        cfg = load_portfolio(config_path)
+        monkeypatch.setenv("TLH_NTFY_TOPIC", secret)
+        capsys.readouterr()
+        dispatch_alerts(cfg, "Title", "Body", dry_run=True)
+        dry_out = capsys.readouterr().out
+        assert secret not in dry_out
+        assert "<redacted>" in dry_out
+
+        # Non-http(s) server schemes and malformed topics are rejected
+        with pytest.raises(NotifyError, match="http:// or https://"):
+            send_ntfy_alert(
+                server="file:///etc/passwd",
+                topic=secret,
+                title="Alert",
+                body="Body",
+                dry_run=False,
+            )
+        with pytest.raises(NotifyError, match="http:// or https://"):
+            send_gotify_alert(
+                url="ftp://gotify.internal",
+                token="AppToken123",
+                title="Alert",
+                body="Body",
+                dry_run=False,
+            )
+        with pytest.raises(NotifyError, match="whitespace or '/'"):
+            send_ntfy_alert(
+                server="https://ntfy.sh",
+                topic="bad/topic",
+                title="Alert",
+                body="Body",
+                dry_run=False,
+            )

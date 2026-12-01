@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import os
 from datetime import date
+from urllib.parse import urlparse
 
 import requests
 
@@ -23,6 +24,18 @@ PLACEHOLDER_GOTIFY_URLS = {"", "https://gotify.example.com"}
 
 class NotifyError(RuntimeError):
     """Raised when a push notification cannot be dispatched."""
+
+
+def _validate_http_url(url: str, field_name: str) -> None:
+    parsed = urlparse(url)
+    if parsed.scheme not in {"http", "https"} or not parsed.netloc:
+        raise NotifyError(f"{field_name} must be a valid http:// or https:// URL, got {url!r}")
+
+
+def _redact_secret(text: str, secret: str) -> str:
+    if not secret:
+        return text
+    return text.replace(secret, "<redacted>")
 
 
 def resolve_ntfy_topic(config: PortfolioConfig) -> str:
@@ -139,9 +152,10 @@ def send_ntfy_alert(
     timeout: int = 15,
 ) -> bool:
     """Publish a push notification to ntfy.sh, or print it in dry-run mode."""
+    safe_target = f"{server.rstrip('/')}/{'<redacted>' if topic else '<unset>'}"
     if dry_run:
         print("\n--- DRY RUN: ntfy.sh notification (not sent) ---")
-        print(f"Target: {server.rstrip('/')}/{topic or '<unset>'}")
+        print(f"Target: {safe_target}")
         print(f"Title:  {title}")
         print(body)
         print("--- END DRY RUN ---")
@@ -153,6 +167,10 @@ def send_ntfy_alert(
             "export TLH_NTFY_TOPIC before running without --dry-run."
         )
 
+    _validate_http_url(server, "ntfy_server")
+    if any(ch.isspace() or ch == "/" for ch in topic):
+        raise NotifyError("ntfy_topic must not contain whitespace or '/' characters.")
+
     url = f"{server.rstrip('/')}/{topic}"
     headers = {
         "Title": title,
@@ -163,7 +181,8 @@ def send_ntfy_alert(
         response = requests.post(url, data=body.encode("utf-8"), headers=headers, timeout=timeout)
         response.raise_for_status()
     except requests.RequestException as exc:
-        raise NotifyError(f"Failed to send ntfy.sh notification to {url}: {exc}") from exc
+        redacted_exc = _redact_secret(str(exc), topic)
+        raise NotifyError(f"Failed to send ntfy.sh notification to {safe_target}: {redacted_exc}") from exc
 
     return True
 
@@ -194,6 +213,8 @@ def send_gotify_alert(
             "or export TLH_GOTIFY_URL and TLH_GOTIFY_TOKEN."
         )
 
+    _validate_http_url(url, "gotify.url")
+
     headers = {
         "X-Gotify-Key": token,
         "Content-Type": "application/json",
@@ -207,7 +228,8 @@ def send_gotify_alert(
         response = requests.post(endpoint, json=payload, headers=headers, timeout=timeout)
         response.raise_for_status()
     except requests.RequestException as exc:
-        raise NotifyError(f"Failed to send Gotify notification to {endpoint}: {exc}") from exc
+        redacted_exc = _redact_secret(str(exc), token)
+        raise NotifyError(f"Failed to send Gotify notification to {endpoint}: {redacted_exc}") from exc
 
     return True
 
@@ -234,7 +256,7 @@ def dispatch_alerts(
             gotify = resolve_gotify_config(config)
             targets.append(f"Gotify ({gotify.url.rstrip('/')}/message, priority={gotify.priority})")
         if use_ntfy:
-            targets.append(f"ntfy.sh ({config.ntfy_server.rstrip('/')}/{resolve_ntfy_topic(config)})")
+            targets.append(f"ntfy.sh ({config.ntfy_server.rstrip('/')}/<redacted>)")
         if not targets:
             targets.append("<none configured — configure Gotify or ntfy.sh>")
 
