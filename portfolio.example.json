@@ -11,7 +11,8 @@
     "min_loss_percent": 5.0,
     "threshold_mode": "both",
     "alert_cooldown_days": 7,
-    "re_alert_additional_drop_percent": 5.0
+    "re_alert_additional_drop_percent": 5.0,
+    "wash_sale_reminder_days": 1
   },
   "groups": {
     "intl_total": {

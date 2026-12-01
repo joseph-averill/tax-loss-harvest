@@ -38,6 +38,7 @@ class Thresholds:
     threshold_mode: ThresholdMode = ThresholdMode.BOTH
     alert_cooldown_days: int = 7
     re_alert_additional_drop_percent: float = 5.0
+    wash_sale_reminder_days: int = 1
 
 
 @dataclass(frozen=True)
@@ -104,6 +105,20 @@ class AlertRecord:
 class State:
     last_run_date: date | None = None
     alerts: dict[str, AlertRecord] = field(default_factory=dict)
+    wash_sale_reminders: dict[str, date] = field(default_factory=dict)
+
+
+@dataclass(frozen=True)
+class WashSaleWarning:
+    key: str
+    kind: str
+    ticker: str
+    identical_tickers: tuple[str, ...]
+    account: str
+    event_date: date
+    safe_on_date: date
+    days_remaining: int
+    message: str
 
 
 @dataclass(frozen=True)

@@ -17,6 +17,8 @@ from tlh.display import (
 from tlh.engine import (
     apply_state_updates,
     evaluate_portfolio,
+    filter_due_wash_sale_warnings,
+    get_active_wash_sale_warnings,
     get_active_wash_windows,
 )
 from tlh.importers import (
@@ -97,8 +99,16 @@ def _cmd_check_or_status(
         return 0
 
     alertable = [ev for ev in evaluations if ev.status == LotStatus.ALERTABLE]
-    if alertable:
-        title, body = format_alert_message(alertable, as_of_date)
+    active_warnings = get_active_wash_sale_warnings(config, evaluations, as_of_date)
+    due_warnings = filter_due_wash_sale_warnings(active_warnings, state, config.thresholds, as_of_date)
+
+    reminded_warnings = active_warnings if alertable else due_warnings
+    if alertable or due_warnings:
+        title, body = format_alert_message(
+            alertable=alertable,
+            as_of_date=as_of_date,
+            wash_warnings=reminded_warnings,
+        )
         providers = dispatch_alerts(
             config=config,
             title=title,
@@ -106,14 +116,25 @@ def _cmd_check_or_status(
             dry_run=args.dry_run,
         )
         if providers:
+            parts: list[str] = []
+            if alertable:
+                parts.append(f"{len(alertable)} harvestable lot(s)")
+            if reminded_warnings:
+                parts.append(f"{len(reminded_warnings)} wash-sale warning(s)")
             con.print(
-                f"[bold green]Sent alert for {len(alertable)} lot(s) via:[/bold green] {', '.join(providers)}."
+                f"[bold green]Sent notification ({', '.join(parts)}) via:[/bold green] {', '.join(providers)}."
             )
     else:
-        con.print("[dim]No new harvest alerts triggered.[/dim]")
+        con.print("[dim]No new harvest alerts or wash-sale warnings triggered.[/dim]")
 
     if not args.dry_run:
-        next_state = apply_state_updates(state, evaluations, as_of_date)
+        next_state = apply_state_updates(
+            state=state,
+            evaluations=evaluations,
+            as_of_date=as_of_date,
+            reminded_warnings=reminded_warnings,
+            active_warnings=active_warnings,
+        )
         save_state(next_state, state_path)
     else:
         con.print("[yellow](Dry run: state.json was not modified.)[/yellow]")

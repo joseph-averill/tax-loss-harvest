@@ -42,6 +42,7 @@ DEFAULT_EXAMPLE_PORTFOLIO: dict[str, Any] = {
         "threshold_mode": "both",
         "alert_cooldown_days": 7,
         "re_alert_additional_drop_percent": 5.0,
+        "wash_sale_reminder_days": 1,
     },
     "groups": {
         "intl_total": {
@@ -205,6 +206,10 @@ def load_portfolio(path: Path) -> PortfolioConfig:
             raw_thresholds.get("re_alert_additional_drop_percent", 5.0),
             "thresholds.re_alert_additional_drop_percent",
         ),
+        wash_sale_reminder_days=_parse_non_negative_int(
+            raw_thresholds.get("wash_sale_reminder_days", 1),
+            "thresholds.wash_sale_reminder_days",
+        ),
     )
 
     raw_groups = raw.get("groups", {})
@@ -353,6 +358,7 @@ def save_portfolio(config: PortfolioConfig, path: Path) -> None:
             "threshold_mode": config.thresholds.threshold_mode.value,
             "alert_cooldown_days": config.thresholds.alert_cooldown_days,
             "re_alert_additional_drop_percent": config.thresholds.re_alert_additional_drop_percent,
+            "wash_sale_reminder_days": config.thresholds.wash_sale_reminder_days,
         },
         "groups": {
             name: {
@@ -425,7 +431,21 @@ def load_state(path: Path) -> State:
             ),
         )
 
-    return State(last_run_date=last_run_date, alerts=alerts)
+    raw_reminders = raw.get("wash_sale_reminders", {})
+    if not isinstance(raw_reminders, dict):
+        raise ConfigError("state.json wash_sale_reminders must be a JSON object")
+
+    wash_sale_reminders: dict[str, date] = {}
+    for key, val in raw_reminders.items():
+        if not isinstance(key, str) or not key.strip():
+            raise ConfigError("state.json wash_sale_reminders keys must be non-empty strings")
+        wash_sale_reminders[key] = _parse_iso_date(val, f"wash_sale_reminders.{key}")
+
+    return State(
+        last_run_date=last_run_date,
+        alerts=alerts,
+        wash_sale_reminders=wash_sale_reminders,
+    )
 
 
 def save_state(state: State, path: Path) -> None:
@@ -439,6 +459,10 @@ def save_state(state: State, path: Path) -> None:
                 "last_alert_price": rec.last_alert_price,
             }
             for lot_id, rec in sorted(state.alerts.items())
+        },
+        "wash_sale_reminders": {
+            key: reminded_date.isoformat()
+            for key, reminded_date in sorted(state.wash_sale_reminders.items())
         },
     }
     _write_json_atomic(path, payload)

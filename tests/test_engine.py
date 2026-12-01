@@ -11,6 +11,8 @@ from tlh.engine import (
     calculate_pnl,
     classify_holding_period,
     evaluate_portfolio,
+    filter_due_wash_sale_warnings,
+    get_active_wash_sale_warnings,
     get_active_wash_windows,
 )
 from tlh.models import (
@@ -300,3 +302,60 @@ class TestCooldownAndState:
         assert windows[0].safe_on_date == date(2026, 12, 11)
         assert windows[1].source == "lot:lot_01"
         assert windows[1].safe_on_date == date(2026, 12, 21)
+
+    def test_ongoing_wash_sale_warnings_continue_through_day_30_and_stop_on_day_31(self) -> None:
+        # User harvested VXUS on 2026-11-01; now holds IXUS (no current loss)
+        lot = TaxLot("lot_ixus", "taxable", "IXUS", "intl_total", date(2026, 11, 1), 100.0, 62.0)
+        activity = [
+            ActivityEntry(ActivityType.LOSS_SALE, "intl_total", "VXUS", "taxable", date(2026, 11, 1), "IXUS")
+        ]
+        cfg = _base_config([lot], activity_log=activity)
+        state = State()
+
+        # Day 5 (2026-11-06): active warning with 26 days remaining (safe on 2026-12-02)
+        evals5 = evaluate_portfolio(cfg, {"IXUS": 63.0}, state, date(2026, 11, 6))
+        active5 = get_active_wash_sale_warnings(cfg, evals5, date(2026, 11, 6))
+        assert len(active5) == 1
+        assert active5[0].safe_on_date == date(2026, 12, 2)
+        assert active5[0].days_remaining == 26
+        assert "VTIAX, VXUS" in active5[0].message
+
+        due5 = filter_due_wash_sale_warnings(active5, state, cfg.thresholds, date(2026, 11, 6))
+        assert len(due5) == 1
+        state = apply_state_updates(state, evals5, date(2026, 11, 6), reminded_warnings=due5, active_warnings=active5)
+
+        # Same day again -> deduplicated (not due)
+        assert filter_due_wash_sale_warnings(active5, state, cfg.thresholds, date(2026, 11, 6)) == []
+
+        # Next day (Day 6) -> continues warning!
+        active6 = get_active_wash_sale_warnings(cfg, evals5, date(2026, 11, 7))
+        due6 = filter_due_wash_sale_warnings(active6, state, cfg.thresholds, date(2026, 11, 7))
+        assert len(due6) == 1
+        assert due6[0].days_remaining == 25
+
+        # Day 30 (2026-12-01) -> final day of 30-day window still warns (1 day remaining)
+        active30 = get_active_wash_sale_warnings(cfg, evals5, date(2026, 12, 1))
+        assert len(active30) == 1
+        assert active30[0].days_remaining == 1
+
+        # Day 31 (2026-12-02) -> window expired -> no warnings and state key pruned
+        active31 = get_active_wash_sale_warnings(cfg, evals5, date(2026, 12, 2))
+        assert active31 == []
+        state = apply_state_updates(state, evals5, date(2026, 12, 2), reminded_warnings=[], active_warnings=active31)
+        assert state.wash_sale_reminders == {}
+
+    def test_wash_sale_reminder_interval_and_disable_option(self) -> None:
+        activity = [
+            ActivityEntry(ActivityType.LOSS_SALE, "intl_total", "VXUS", "taxable", date(2026, 11, 1), "IXUS")
+        ]
+        cfg = _base_config([], activity_log=activity, thresholds=Thresholds(wash_sale_reminder_days=3))
+        active = get_active_wash_sale_warnings(cfg, [], date(2026, 11, 2))
+        state = State(wash_sale_reminders={active[0].key: date(2026, 11, 2)})
+
+        # Day +2 (< 3) -> suppressed; Day +3 (>= 3) -> due
+        assert filter_due_wash_sale_warnings(active, state, cfg.thresholds, date(2026, 11, 4)) == []
+        assert len(filter_due_wash_sale_warnings(active, state, cfg.thresholds, date(2026, 11, 5))) == 1
+
+        # wash_sale_reminder_days == 0 disables standalone reminders
+        disabled = Thresholds(wash_sale_reminder_days=0)
+        assert filter_due_wash_sale_warnings(active, State(), disabled, date(2026, 11, 2)) == []

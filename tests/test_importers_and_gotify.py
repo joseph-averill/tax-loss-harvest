@@ -103,6 +103,93 @@ class TestGotifyNotifications:
         with pytest.raises(NotifyError, match="No notification provider is configured"):
             dispatch_alerts(cfg, "Title", "Body", dry_run=False)
 
+    def test_cli_check_continues_sending_wash_sale_warnings_during_30_day_window(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        config_path = tmp_path / "portfolio.json"
+        state_path = tmp_path / "state.json"
+        assert run_cli(["init", "--config", str(config_path)]) == 0
+
+        # Harvest lot_01 on 2026-11-01 into IXUS -> active 30-day wash-sale window until 2026-12-02
+        assert (
+            run_cli(
+                [
+                    "harvest",
+                    "lot_01",
+                    "--config",
+                    str(config_path),
+                    "--state",
+                    str(state_path),
+                    "--date",
+                    "2026-11-01",
+                    "--replacement",
+                    "IXUS",
+                    "--replacement-shares",
+                    "140",
+                    "--replacement-price",
+                    "62.0",
+                ]
+            )
+            == 0
+        )
+
+        monkeypatch.delenv("TLH_NTFY_TOPIC", raising=False)
+        monkeypatch.setenv("TLH_GOTIFY_URL", "https://gotify.internal")
+        monkeypatch.setenv("TLH_GOTIFY_TOKEN", "secret-gotify-token")
+
+        # IXUS is up (no harvestable lots!), yet wash-sale warning MUST keep firing during the 30-day window
+        provider = FakePriceProvider({"IXUS": 64.0})
+        mock_resp = MagicMock()
+        mock_resp.raise_for_status.return_value = None
+
+        with patch("tlh.notify.requests.post", return_value=mock_resp) as mock_post:
+            # Day 5: sends standalone Wash-Sale Warning via Gotify
+            assert (
+                run_cli(
+                    ["check", "--config", str(config_path), "--state", str(state_path), "--date", "2026-11-06"],
+                    price_provider=provider,
+                )
+                == 0
+            )
+            assert mock_post.call_count == 1
+            payload = mock_post.call_args.kwargs["json"]
+            assert "Wash-Sale Warning" in payload["title"]
+            assert "Do NOT buy VTIAX, VXUS" in payload["message"]
+            assert "2026-12-02" in payload["message"]
+
+            # Same day again: deduplicated (no second push)
+            assert (
+                run_cli(
+                    ["check", "--config", str(config_path), "--state", str(state_path), "--date", "2026-11-06"],
+                    price_provider=provider,
+                )
+                == 0
+            )
+            assert mock_post.call_count == 1
+
+            # Next day (Day 6): continues warning!
+            assert (
+                run_cli(
+                    ["check", "--config", str(config_path), "--state", str(state_path), "--date", "2026-11-07"],
+                    price_provider=provider,
+                )
+                == 0
+            )
+            assert mock_post.call_count == 2
+            assert "25 days remaining" in mock_post.call_args.kwargs["json"]["message"]
+
+            # Day 31 (2026-12-02): window expired -> stops sending warnings
+            assert (
+                run_cli(
+                    ["check", "--config", str(config_path), "--state", str(state_path), "--date", "2026-12-02"],
+                    price_provider=provider,
+                )
+                == 0
+            )
+            assert mock_post.call_count == 2
+
 
 class TestBrokerageCsvImporters:
     def test_fidelity_csv_auto_parse_and_sync_preserves_unchanged_lot_ids(

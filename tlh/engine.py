@@ -18,6 +18,7 @@ from tlh.models import (
     ThresholdMode,
     Thresholds,
     TickerGroup,
+    WashSaleWarning,
 )
 
 WASH_SALE_DAYS = 30
@@ -357,12 +358,126 @@ def evaluate_portfolio(
     ]
 
 
+def get_active_wash_sale_warnings(
+    config: PortfolioConfig,
+    evaluations: list[LotEvaluation],
+    as_of_date: date,
+) -> list[WashSaleWarning]:
+    """Return active 30-day wash-sale warnings that notifications should keep surfacing.
+
+    Includes:
+    1. Post-harvest `loss_sale` windows (0..30 days after a loss sale) warning not to
+       repurchase the sold ticker or any substantially identical security in any account.
+    2. Threshold-meeting taxable lots currently `WASH_BLOCKED` by an active 30-day window.
+    """
+    warnings: list[WashSaleWarning] = []
+    seen_keys: set[str] = set()
+
+    for entry in config.activity_log:
+        if entry.type != ActivityType.LOSS_SALE:
+            continue
+        days_since = (as_of_date - entry.date).days
+        if not (0 <= days_since <= WASH_SALE_DAYS):
+            continue
+
+        group = config.groups.get(entry.group)
+        identicals = (
+            tuple(sorted(resolve_identical_set(entry.ticker, group)))
+            if group is not None
+            else (entry.ticker.upper(),)
+        )
+        safe_on = entry.date + timedelta(days=WASH_SALE_DAYS + 1)
+        days_remaining = (safe_on - as_of_date).days
+        key = f"loss_sale:{entry.ticker.upper()}:{entry.date.isoformat()}"
+        if key in seen_keys:
+            continue
+        seen_keys.add(key)
+
+        avoid_list = ", ".join(identicals)
+        day_noun = "day" if days_remaining == 1 else "days"
+        warnings.append(
+            WashSaleWarning(
+                key=key,
+                kind="loss_sale",
+                ticker=entry.ticker.upper(),
+                identical_tickers=identicals,
+                account=entry.account,
+                event_date=entry.date,
+                safe_on_date=safe_on,
+                days_remaining=days_remaining,
+                message=(
+                    f"Do NOT buy {avoid_list} in ANY account until {safe_on.isoformat()} "
+                    f"({days_remaining} {day_noun} remaining; {entry.ticker.upper()} sold at a loss on {entry.date.isoformat()})"
+                ),
+            )
+        )
+
+    for ev in evaluations:
+        if ev.status != LotStatus.WASH_BLOCKED or ev.safe_on_date is None:
+            continue
+        days_remaining = (ev.safe_on_date - as_of_date).days
+        if days_remaining <= 0:
+            continue
+        group = config.groups.get(ev.lot.group)
+        identicals = (
+            tuple(sorted(resolve_identical_set(ev.lot.ticker, group)))
+            if group is not None
+            else (ev.lot.ticker.upper(),)
+        )
+        key = f"wash_blocked:{ev.lot.id}:{ev.safe_on_date.isoformat()}"
+        if key in seen_keys:
+            continue
+        seen_keys.add(key)
+
+        day_noun = "day" if days_remaining == 1 else "days"
+        warnings.append(
+            WashSaleWarning(
+                key=key,
+                kind="wash_blocked_lot",
+                ticker=ev.lot.ticker.upper(),
+                identical_tickers=identicals,
+                account=ev.lot.account,
+                event_date=as_of_date,
+                safe_on_date=ev.safe_on_date,
+                days_remaining=days_remaining,
+                message=(
+                    f"{ev.lot.ticker} ({ev.lot.id}) down -${ev.loss_dollars:,.2f} (-{ev.loss_percent:.1f}%) "
+                    f"but WASH-BLOCKED for {days_remaining} more {day_noun}: {ev.reason}"
+                ),
+            )
+        )
+
+    warnings.sort(key=lambda w: (w.safe_on_date, w.kind, w.ticker))
+    return warnings
+
+
+def filter_due_wash_sale_warnings(
+    warnings: list[WashSaleWarning],
+    state: State,
+    thresholds: Thresholds,
+    as_of_date: date,
+) -> list[WashSaleWarning]:
+    """Return wash-sale warnings due for notification based on `wash_sale_reminder_days`."""
+    if thresholds.wash_sale_reminder_days <= 0:
+        return []
+    due: list[WashSaleWarning] = []
+    for warning in warnings:
+        last_reminded = state.wash_sale_reminders.get(warning.key)
+        if last_reminded is None:
+            due.append(warning)
+        elif (as_of_date - last_reminded).days >= thresholds.wash_sale_reminder_days:
+            due.append(warning)
+    return due
+
+
 def apply_state_updates(
     state: State,
     evaluations: list[LotEvaluation],
     as_of_date: date,
+    reminded_warnings: list[WashSaleWarning] | None = None,
+    active_warnings: list[WashSaleWarning] | None = None,
 ) -> State:
-    """Return updated State reflecting sent alerts and recovered lots."""
+    """Return updated State reflecting sent alerts, recovered lots, and wash-sale reminders."""
     next_alerts = dict(state.alerts)
     for ev in evaluations:
         if ev.status == LotStatus.ALERTABLE and ev.current_price is not None:
@@ -375,7 +490,23 @@ def apply_state_updates(
             # Recovery reset: allow immediate alert if the lot later drops again.
             next_alerts.pop(ev.lot.id, None)
 
-    return State(last_run_date=as_of_date, alerts=next_alerts)
+    if active_warnings is not None:
+        active_keys = {w.key for w in active_warnings}
+        next_reminders = {
+            key: dt for key, dt in state.wash_sale_reminders.items() if key in active_keys
+        }
+    else:
+        next_reminders = dict(state.wash_sale_reminders)
+
+    if reminded_warnings:
+        for warning in reminded_warnings:
+            next_reminders[warning.key] = as_of_date
+
+    return State(
+        last_run_date=as_of_date,
+        alerts=next_alerts,
+        wash_sale_reminders=next_reminders,
+    )
 
 
 def get_active_wash_windows(

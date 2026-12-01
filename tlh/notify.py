@@ -7,7 +7,7 @@ from datetime import date
 
 import requests
 
-from tlh.models import GotifyConfig, HoldingPeriod, LotEvaluation, PortfolioConfig
+from tlh.models import GotifyConfig, HoldingPeriod, LotEvaluation, PortfolioConfig, WashSaleWarning
 
 PLACEHOLDER_NTFY_TOPICS = {"", "replace-with-unguessable-topic"}
 PLACEHOLDER_GOTIFY_TOKENS = {"", "replace-with-gotify-app-token"}
@@ -55,28 +55,44 @@ def is_gotify_configured(config: PortfolioConfig) -> bool:
 def format_alert_message(
     alertable: list[LotEvaluation],
     as_of_date: date,
+    wash_warnings: list[WashSaleWarning] | None = None,
 ) -> tuple[str, str]:
-    """Build a single grouped summary (title, body) for all alertable lots."""
-    total_loss = sum(ev.loss_dollars for ev in alertable)
-    count = len(alertable)
-    noun = "lot" if count == 1 else "lots"
-    title = f"TLH Alert ({as_of_date.isoformat()}): {count} {noun} ready (-${total_loss:,.2f})"
-
+    """Build a single grouped summary (title, body) for harvestable lots and/or active wash-sale warnings."""
+    warnings = wash_warnings or []
     lines: list[str] = []
-    for ev in alertable:
-        term = "LT" if ev.holding_period == HoldingPeriod.LONG_TERM else "ST"
-        price_str = f"${ev.current_price:,.2f}" if ev.current_price is not None else "n/a"
-        quiet_str = (
-            ev.quiet_period_end_date.isoformat()
-            if ev.quiet_period_end_date is not None
-            else "31 days"
-        )
-        lines.append(
-            f"- {ev.lot.ticker} ({ev.lot.id}, {ev.lot.shares:g} sh @ {price_str}, {term}): "
-            f"-${ev.loss_dollars:,.2f} (-{ev.loss_percent:.1f}%)"
-        )
-        lines.append(f"  Swap: Sell {ev.lot.ticker} -> Buy {ev.recommended_partner}")
-        lines.append(f"  Avoid buying {ev.lot.ticker}/identicals until: {quiet_str}")
+
+    if alertable:
+        total_loss = sum(ev.loss_dollars for ev in alertable)
+        count = len(alertable)
+        noun = "lot" if count == 1 else "lots"
+        suffix = f" + {len(warnings)} wash-sale warning(s)" if warnings else ""
+        title = f"TLH Alert ({as_of_date.isoformat()}): {count} {noun} ready (-${total_loss:,.2f}){suffix}"
+
+        for ev in alertable:
+            term = "LT" if ev.holding_period == HoldingPeriod.LONG_TERM else "ST"
+            price_str = f"${ev.current_price:,.2f}" if ev.current_price is not None else "n/a"
+            quiet_str = (
+                ev.quiet_period_end_date.isoformat()
+                if ev.quiet_period_end_date is not None
+                else "31 days"
+            )
+            lines.append(
+                f"- {ev.lot.ticker} ({ev.lot.id}, {ev.lot.shares:g} sh @ {price_str}, {term}): "
+                f"-${ev.loss_dollars:,.2f} (-{ev.loss_percent:.1f}%)"
+            )
+            lines.append(f"  Swap: Sell {ev.lot.ticker} -> Buy {ev.recommended_partner}")
+            lines.append(f"  Avoid buying {ev.lot.ticker}/identicals until: {quiet_str}")
+    else:
+        w_count = len(warnings)
+        noun = "warning" if w_count == 1 else "warnings"
+        title = f"Wash-Sale Warning ({as_of_date.isoformat()}): {w_count} active 30-day {noun}"
+
+    if warnings:
+        if lines:
+            lines.append("")
+        lines.append("ACTIVE 30-DAY WASH-SALE WARNINGS:")
+        for warning in warnings:
+            lines.append(f"- {warning.message}")
 
     lines.append("")
     lines.append(
