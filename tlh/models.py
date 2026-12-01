@@ -17,6 +17,25 @@ class ActivityType(StrEnum):
     LOSS_SALE = "loss_sale"
 
 
+class AccountType(StrEnum):
+    TAXABLE = "taxable"
+    IRA = "ira"
+    ROTH_IRA = "roth_ira"
+    K401 = "401k"
+    ROTH_401K = "roth_401k"
+    HSA = "hsa"
+    TAX_ADVANTAGED = "tax_advantaged"
+
+
+@dataclass(frozen=True)
+class AccountConfig:
+    type: AccountType
+
+    @property
+    def is_taxable(self) -> bool:
+        return self.type == AccountType.TAXABLE
+
+
 class HoldingPeriod(StrEnum):
     SHORT_TERM = "short_term"
     LONG_TERM = "long_term"
@@ -92,6 +111,25 @@ class PortfolioConfig:
     activity_log: list[ActivityEntry] = field(default_factory=list)
     ntfy_server: str = "https://ntfy.sh"
     gotify: GotifyConfig = field(default_factory=GotifyConfig)
+    accounts: dict[str, AccountConfig] = field(default_factory=dict)
+
+    def get_account_type(self, account_name: str) -> AccountType:
+        """Resolve an account name to its AccountType (backward-compatible if `accounts` is empty)."""
+        stripped = account_name.strip()
+        if stripped in self.accounts:
+            return self.accounts[stripped].type
+        lower = stripped.lower()
+        for name, acct in self.accounts.items():
+            if name.lower() == lower:
+                return acct.type
+        # Backward compatibility when no explicit `accounts` map is configured
+        try:
+            return AccountType(lower)
+        except ValueError:
+            return AccountType.TAX_ADVANTAGED
+
+    def is_taxable_account(self, account_name: str) -> bool:
+        return self.get_account_type(account_name) == AccountType.TAXABLE
 
 
 @dataclass(frozen=True)

@@ -229,7 +229,8 @@ def evaluate_lot(
     if price is not None:
         market_value, unrealized_pnl, loss_dollars, loss_percent = calculate_pnl(lot, price)
 
-    if not lot.is_taxable:
+    if not config.is_taxable_account(lot.account):
+        acct_type = config.get_account_type(lot.account).value
         return LotEvaluation(
             lot=lot,
             status=LotStatus.BLOCKER_ONLY,
@@ -239,7 +240,7 @@ def evaluate_lot(
             loss_dollars=loss_dollars,
             loss_percent=loss_percent,
             holding_period=holding_period,
-            reason=f"Non-taxable account ({lot.account}); tracked for wash-sale blocking only",
+            reason=f"Non-taxable account ({lot.account}, {acct_type}); tracked for wash-sale blocking only",
         )
 
     if price is None:

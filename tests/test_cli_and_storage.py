@@ -275,3 +275,191 @@ def test_notify_rejects_placeholder_topic_when_not_dry_run() -> None:
             body="Body",
             dry_run=False,
         )
+
+
+def test_multiple_named_taxable_and_401k_accounts_workflow(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    config_path = tmp_path / "portfolio.json"
+    state_path = tmp_path / "state.json"
+    assert run_cli(["init", "--config", str(config_path)]) == 0
+
+    # Register multiple taxable and tax-advantaged accounts
+    assert run_cli(["add-account", "fidelity_taxable", "--type", "taxable", "--config", str(config_path)]) == 0
+    assert run_cli(["add-account", "schwab_joint", "--type", "taxable", "--config", str(config_path)]) == 0
+    assert run_cli(["add-account", "work_401k", "--type", "401k", "--config", str(config_path)]) == 0
+
+    # Unknown account is rejected with helpful message
+    assert (
+        run_cli(
+            [
+                "add-lot",
+                "--config",
+                str(config_path),
+                "--account",
+                "typo_account",
+                "--ticker",
+                "VTI",
+                "--group",
+                "us_total",
+                "--date",
+                "2025-05-01",
+                "--shares",
+                "20",
+                "--cost-basis",
+                "280.0",
+            ]
+        )
+        == 1
+    )
+
+    # Add taxable lots in two separate named taxable accounts + a 401k blocker lot
+    assert (
+        run_cli(
+            [
+                "add-lot",
+                "--config",
+                str(config_path),
+                "--account",
+                "fidelity_taxable",
+                "--ticker",
+                "VTI",
+                "--group",
+                "us_total",
+                "--date",
+                "2025-05-01",
+                "--shares",
+                "40",
+                "--cost-basis",
+                "285.0",
+            ]
+        )
+        == 0
+    )
+    assert (
+        run_cli(
+            [
+                "add-lot",
+                "--config",
+                str(config_path),
+                "--account",
+                "schwab_joint",
+                "--ticker",
+                "VTI",
+                "--group",
+                "us_total",
+                "--date",
+                "2025-04-01",
+                "--shares",
+                "50",
+                "--cost-basis",
+                "290.0",
+            ]
+        )
+        == 0
+    )
+    assert (
+        run_cli(
+            [
+                "add-lot",
+                "--config",
+                str(config_path),
+                "--account",
+                "work_401k",
+                "--ticker",
+                "VXUS",
+                "--group",
+                "intl_total",
+                "--date",
+                "2026-11-20",
+                "--shares",
+                "20",
+                "--cost-basis",
+                "60.0",
+            ]
+        )
+        == 0
+    )
+
+    # Syncing Fidelity CSV only affects fidelity_taxable, leaving schwab_joint untouched
+    csv_path = tmp_path / "fidelity.csv"
+    csv_path.write_text(
+        "Symbol,Acquired,Quantity,Cost Basis Per Share\n"
+        "VTI,2025-05-01,40,$285.00\n",
+        encoding="utf-8",
+    )
+    assert (
+        run_cli(
+            [
+                "import-csv",
+                str(csv_path),
+                "--config",
+                str(config_path),
+                "--account",
+                "fidelity_taxable",
+            ]
+        )
+        == 0
+    )
+    cfg = load_portfolio(config_path)
+    accounts_present = {lot.account for lot in cfg.lots}
+    assert {"fidelity_taxable", "schwab_joint", "work_401k"}.issubset(accounts_present)
+
+    # Both fidelity_taxable and schwab_joint VTI lots are ALERTABLE; lot_01 VXUS is blocked by work_401k!
+    provider = FakePriceProvider({"VTI": 260.0, "VXUS": 58.0})
+    assert (
+        run_cli(
+            [
+                "check",
+                "--dry-run",
+                "--config",
+                str(config_path),
+                "--state",
+                str(state_path),
+                "--date",
+                "2026-11-30",
+            ],
+            price_provider=provider,
+        )
+        == 0
+    )
+    out = capsys.readouterr().out
+    assert "fidelity_taxable" in out
+    assert "schwab_joint" in out
+    assert "work_401k" in out
+    assert "WASH_BLOCKED" in out
+
+    # Harvesting a 401k lot is rejected; harvesting a named taxable lot succeeds
+    lot_401k = next(lot.id for lot in cfg.lots if lot.account == "work_401k")
+    lot_schwab = next(lot.id for lot in cfg.lots if lot.account == "schwab_joint")
+    assert run_cli(["harvest", lot_401k, "--config", str(config_path), "--state", str(state_path)]) == 1
+    assert (
+        run_cli(
+            [
+                "harvest",
+                lot_schwab,
+                "--config",
+                str(config_path),
+                "--state",
+                str(state_path),
+                "--date",
+                "2026-11-30",
+                "--replacement",
+                "ITOT",
+            ]
+        )
+        == 0
+    )
+
+    # Test-notify dispatches to Gotify when configured
+    monkeypatch.delenv("TLH_NTFY_TOPIC", raising=False)
+    monkeypatch.setenv("TLH_GOTIFY_URL", "https://gotify.internal")
+    monkeypatch.setenv("TLH_GOTIFY_TOKEN", "secret-token")
+    mock_resp = MagicMock()
+    mock_resp.raise_for_status.return_value = None
+    with patch("tlh.notify.requests.post", return_value=mock_resp) as mock_post:
+        assert run_cli(["test-notify", "--config", str(config_path)]) == 0
+        assert mock_post.call_count == 1
+        assert mock_post.call_args.kwargs["json"]["title"] == "TLH Test Notification"

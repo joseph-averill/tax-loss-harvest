@@ -8,7 +8,8 @@ A lightweight, local-first Python CLI tool (`tlh`) that monitors ETF tax lots (m
 - **Local-first & privacy-safe:** No brokerage APIs, web servers, or cloud databases. Personal files default to `~/.config/tlh/` outside the repository, and `.gitignore` blocks `portfolio.json`, `state.json`, and `*.csv`.
 - **Brokerage CSV import & sync:** Sync downloaded cost-basis CSV files from **Fidelity**, **Vanguard**, and **Charles Schwab** (`tlh import-csv`) with `--dry-run` diffs and lot-ID preservation.
 - **Gotify + `ntfy.sh` push alerts:** Dispatch grouped summary notifications to Gotify (`TLH_GOTIFY_URL` + `TLH_GOTIFY_TOKEN`), `ntfy.sh` (`TLH_NTFY_TOPIC`), or both.
-- **Cross-account wash-sale protection & ongoing 30-day warnings:** Blocks harvesting if any identical ticker was purchased or DRIP'd within ±30 calendar days across **any** account (taxable, IRA, Roth IRA, 401(k), HSA) via either `lots` or `activity_log`, and continues sending countdown wash-sale warning notifications throughout active 30-day post-harvest windows (configurable via `wash_sale_reminder_days`, default `1` day).
+- **Multi-account support:** Separate account names from tax types (`accounts` map supporting multiple `taxable`, `ira`, `roth_ira`, `401k`, `roth_401k`, `hsa`, and `tax_advantaged` accounts) so each account syncs independently via CSV while wash-sale checks span all accounts globally.
+- **Cross-account wash-sale protection & ongoing 30-day warnings:** Blocks harvesting if any identical ticker was purchased or DRIP'd within ±30 calendar days across **any** account via either `lots` or `activity_log`, and continues sending countdown wash-sale warning notifications throughout active 30-day post-harvest windows (configurable via `wash_sale_reminder_days`, default `1` day).
 - **Smart partner selection:** Picks the first safe replacement ETF partner, skipping tickers sold at a loss within the past 30 days, and supports multi-hop partner cycling (e.g., `VXUS → IXUS → VEU / VXUS`).
 - **Noise-free notifications:** Requires both dollar and percentage loss thresholds by default (`threshold_mode: "both"`), enforces alert cooldowns, and re-alerts immediately on deeper drops.
 - **Clean terminal output:** Styled [`rich`](https://github.com/Textualize/rich) tables, color-coded status badges, wash-sale panels, and CSV diffs interactively — automatically falling back to plain text in `cron`/`launchd` logs.
@@ -52,7 +53,9 @@ pip install -e ".[dev]"
 | Command | Description |
 | --- | --- |
 | `tlh init [--force]` | Create `~/.config/tlh/portfolio.json` from the example template |
-| `tlh import-csv <file.csv> [--format auto\|fidelity\|vanguard\|schwab] [--account taxable] [--mode sync\|append] [--dry-run]` | Import & sync tax lots from a downloaded brokerage cost-basis CSV |
+| `tlh add-account <name> --type taxable\|ira\|roth_ira\|401k\|roth_401k\|hsa\|tax_advantaged` | Register a named account (e.g. `fidelity_taxable`, `work_401k`) with its tax type |
+| `tlh test-notify [--dry-run]` | Send a test push notification to verify Gotify / `ntfy.sh` setup |
+| `tlh import-csv <file.csv> [--format auto\|fidelity\|vanguard\|schwab] [--account NAME] [--mode sync\|append] [--dry-run]` | Import & sync tax lots from a downloaded brokerage cost-basis CSV |
 | `tlh check [--dry-run] [--date YYYY-MM-DD]` | Fetch closing prices, evaluate lots, send grouped Gotify / `ntfy.sh` alert, update `state.json` |
 | `tlh status [--date YYYY-MM-DD]` | Print read-only status of all lots and active 30-day wash-sale windows |
 | `tlh add-lot --account ... --ticker ... --group ... --date ... --shares ... --cost-basis ...` | Validate and append a tax lot (taxable or non-taxable blocker) |

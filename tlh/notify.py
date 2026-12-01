@@ -77,7 +77,7 @@ def format_alert_message(
                 else "31 days"
             )
             lines.append(
-                f"- {ev.lot.ticker} ({ev.lot.id}, {ev.lot.shares:g} sh @ {price_str}, {term}): "
+                f"- {ev.lot.ticker} ({ev.lot.id}, {ev.lot.account}, {ev.lot.shares:g} sh @ {price_str}, {term}): "
                 f"-${ev.loss_dollars:,.2f} (-{ev.loss_percent:.1f}%)"
             )
             lines.append(f"  Swap: Sell {ev.lot.ticker} -> Buy {ev.recommended_partner}")

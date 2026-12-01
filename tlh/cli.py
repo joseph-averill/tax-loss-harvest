@@ -29,9 +29,12 @@ from tlh.importers import (
     parse_brokerage_csv,
 )
 from tlh.models import (
+    AccountConfig,
+    AccountType,
     ActivityEntry,
     ActivityType,
     LotStatus,
+    PortfolioConfig,
     TaxLot,
 )
 from tlh.notify import NotifyError, dispatch_alerts, format_alert_message
@@ -142,10 +145,60 @@ def _cmd_check_or_status(
     return 0
 
 
+def _validate_account_name(config: PortfolioConfig, account_name: str) -> str:
+    cleaned = account_name.strip()
+    if not cleaned:
+        raise ConfigError("--account must be a non-empty string")
+    if config.accounts and cleaned not in config.accounts:
+        raise ConfigError(
+            f"Account {cleaned!r} is not defined in accounts "
+            f"(available: {', '.join(sorted(config.accounts))}). "
+            f"Add it first with: tlh add-account {cleaned} --type taxable|ira|roth_ira|401k|roth_401k|hsa|tax_advantaged"
+        )
+    return cleaned
+
+
+def _cmd_add_account(args: argparse.Namespace) -> int:
+    con = get_console()
+    config_path = Path(args.config).expanduser() if args.config else get_default_config_path()
+    config = load_portfolio(config_path)
+
+    name = args.name.strip()
+    if not name:
+        raise ConfigError("Account name must be non-empty")
+    if name in config.accounts and not args.force:
+        raise ConfigError(f"Account {name!r} already exists (type={config.accounts[name].type.value}). Use --force to update.")
+
+    acct_type = AccountType(args.type)
+    config.accounts[name] = AccountConfig(type=acct_type)
+    save_portfolio(config, config_path)
+    con.print(f"[bold green]Saved account {name!r}[/bold green] (type={acct_type.value}) in {config_path}.")
+    return 0
+
+
+def _cmd_test_notify(args: argparse.Namespace) -> int:
+    con = get_console()
+    config_path = Path(args.config).expanduser() if args.config else get_default_config_path()
+    config = load_portfolio(config_path)
+
+    title = "TLH Test Notification"
+    body = "Push notifications are configured and working for tax-loss-harvest."
+    providers = dispatch_alerts(
+        config=config,
+        title=title,
+        body=body,
+        dry_run=args.dry_run,
+    )
+    if providers:
+        con.print(f"[bold green]Test notification sent via:[/bold green] {', '.join(providers)}.")
+    return 0
+
+
 def _cmd_add_lot(args: argparse.Namespace) -> int:
     config_path = Path(args.config).expanduser() if args.config else get_default_config_path()
     config = load_portfolio(config_path)
 
+    account = _validate_account_name(config, args.account)
     group_name = args.group
     if group_name not in config.groups:
         raise ConfigError(f"Group {group_name!r} not found in portfolio.json (available: {', '.join(sorted(config.groups))})")
@@ -169,7 +222,7 @@ def _cmd_add_lot(args: argparse.Namespace) -> int:
 
     new_lot = TaxLot(
         id=lot_id,
-        account=args.account.strip(),
+        account=account,
         ticker=ticker,
         group=group_name,
         purchase_date=_parse_cli_date(args.date),
@@ -186,6 +239,7 @@ def _cmd_log_activity(args: argparse.Namespace) -> int:
     config_path = Path(args.config).expanduser() if args.config else get_default_config_path()
     config = load_portfolio(config_path)
 
+    account = _validate_account_name(config, args.account)
     group_name = args.group
     if group_name not in config.groups:
         raise ConfigError(f"Group {group_name!r} not found in portfolio.json")
@@ -195,7 +249,7 @@ def _cmd_log_activity(args: argparse.Namespace) -> int:
         type=act_type,
         group=group_name,
         ticker=args.ticker.strip().upper(),
-        account=args.account.strip(),
+        account=account,
         date=_parse_cli_date(args.date),
         replacement_ticker=args.replacement.strip().upper() if args.replacement else None,
     )
@@ -218,8 +272,11 @@ def _cmd_harvest(args: argparse.Namespace) -> int:
         raise ConfigError(f"Lot {args.lot_id!r} not found in {config_path}")
 
     lot = config.lots[target_idx]
-    if not lot.is_taxable:
-        raise ConfigError(f"Lot {lot.id!r} is in non-taxable account {lot.account!r} and cannot be harvested")
+    if not config.is_taxable_account(lot.account):
+        acct_type = config.get_account_type(lot.account).value
+        raise ConfigError(
+            f"Lot {lot.id!r} is in non-taxable account {lot.account!r} (type={acct_type}) and cannot be harvested"
+        )
 
     sold_shares = lot.shares if args.shares is None else float(args.shares)
     if sold_shares <= 0 or sold_shares > lot.shares:
@@ -301,6 +358,7 @@ def _cmd_import_csv(args: argparse.Namespace) -> int:
     csv_path = Path(args.csv_file).expanduser()
 
     config = load_portfolio(config_path)
+    account = _validate_account_name(config, args.account)
     parsed = parse_brokerage_csv(
         csv_path=csv_path,
         broker_format=BrokerFormat(args.format),
@@ -309,7 +367,7 @@ def _cmd_import_csv(args: argparse.Namespace) -> int:
     new_lots, report = apply_csv_import(
         config=config,
         parse_result=parsed,
-        account=args.account,
+        account=account,
         mode=ImportMode(args.mode),
         scope=SyncScope(args.scope),
         ticker_override=args.ticker,
@@ -319,7 +377,7 @@ def _cmd_import_csv(args: argparse.Namespace) -> int:
     render_import_report(
         report=report,
         mode=args.mode,
-        account=args.account,
+        account=account,
         dry_run=args.dry_run,
         console=con,
     )
@@ -425,6 +483,23 @@ def build_parser() -> argparse.ArgumentParser:
     p_import.add_argument("--strict", action="store_true", help="Fail if CSV contains tickers not in portfolio groups")
     p_import.add_argument("--dry-run", action="store_true", help="Preview lot diff without modifying portfolio.json")
 
+    # add-account
+    p_acct = subparsers.add_parser("add-account", help="Register a named account with its tax type in portfolio.json")
+    p_acct.add_argument("name", help="Account name (e.g. fidelity_taxable, schwab_joint, work_401k, vanguard_ira)")
+    p_acct.add_argument(
+        "--type",
+        required=True,
+        choices=[t.value for t in AccountType],
+        help="Account tax type (taxable accounts are harvestable; all others are wash-sale blockers only)",
+    )
+    p_acct.add_argument("--config", help="Path to portfolio.json")
+    p_acct.add_argument("--force", action="store_true", help="Update an existing account's type")
+
+    # test-notify
+    p_test = subparsers.add_parser("test-notify", help="Send a test push notification to configured Gotify / ntfy.sh")
+    p_test.add_argument("--config", help="Path to portfolio.json")
+    p_test.add_argument("--dry-run", action="store_true", help="Preview test notification without sending")
+
     return parser
 
 
@@ -451,6 +526,10 @@ def run_cli(
             return _cmd_harvest(args)
         if args.command == "import-csv":
             return _cmd_import_csv(args)
+        if args.command == "add-account":
+            return _cmd_add_account(args)
+        if args.command == "test-notify":
+            return _cmd_test_notify(args)
         parser.error(f"Unknown command: {args.command}")
         return 2
     except (ConfigError, NotifyError) as exc:

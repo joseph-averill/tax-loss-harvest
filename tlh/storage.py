@@ -11,6 +11,8 @@ from pathlib import Path
 from typing import Any
 
 from tlh.models import (
+    AccountConfig,
+    AccountType,
     ActivityEntry,
     ActivityType,
     AlertRecord,
@@ -43,6 +45,10 @@ DEFAULT_EXAMPLE_PORTFOLIO: dict[str, Any] = {
         "alert_cooldown_days": 7,
         "re_alert_additional_drop_percent": 5.0,
         "wash_sale_reminder_days": 1,
+    },
+    "accounts": {
+        "taxable": {"type": "taxable"},
+        "ira": {"type": "ira"},
     },
     "groups": {
         "intl_total": {
@@ -212,6 +218,26 @@ def load_portfolio(path: Path) -> PortfolioConfig:
         ),
     )
 
+    raw_accounts = raw.get("accounts", {})
+    if not isinstance(raw_accounts, dict):
+        raise ConfigError("accounts must be a JSON object")
+
+    accounts: dict[str, AccountConfig] = {}
+    for acct_name, acct_val in raw_accounts.items():
+        if not isinstance(acct_name, str) or not acct_name.strip():
+            raise ConfigError("accounts keys must be non-empty strings")
+        if not isinstance(acct_val, dict):
+            raise ConfigError(f"accounts.{acct_name} must be a JSON object")
+        type_raw = acct_val.get("type")
+        try:
+            acct_type = AccountType(type_raw)
+        except ValueError as exc:
+            valid_types = ", ".join(t.value for t in AccountType)
+            raise ConfigError(
+                f"accounts.{acct_name}.type must be one of ({valid_types}), got {type_raw!r}"
+            ) from exc
+        accounts[acct_name.strip()] = AccountConfig(type=acct_type)
+
     raw_groups = raw.get("groups", {})
     if not isinstance(raw_groups, dict) or not raw_groups:
         raise ConfigError("groups must be a non-empty JSON object")
@@ -253,6 +279,12 @@ def load_portfolio(path: Path) -> PortfolioConfig:
         account = item.get("account")
         if not isinstance(account, str) or not account.strip():
             raise ConfigError(f"lots[{idx}].account must be a non-empty string")
+        account = account.strip()
+        if accounts and account not in accounts:
+            raise ConfigError(
+                f"lots[{idx}].account {account!r} is not defined in accounts "
+                f"(available: {', '.join(sorted(accounts))})"
+            )
 
         ticker = item.get("ticker")
         if not isinstance(ticker, str) or not ticker.strip():
@@ -312,6 +344,12 @@ def load_portfolio(path: Path) -> PortfolioConfig:
         account = item.get("account")
         if not isinstance(account, str) or not account.strip():
             raise ConfigError(f"activity_log[{idx}].account must be a non-empty string")
+        account = account.strip()
+        if accounts and account not in accounts:
+            raise ConfigError(
+                f"activity_log[{idx}].account {account!r} is not defined in accounts "
+                f"(available: {', '.join(sorted(accounts))})"
+            )
 
         replacement_raw = item.get("replacement_ticker")
         replacement_ticker: str | None = None
@@ -335,6 +373,7 @@ def load_portfolio(path: Path) -> PortfolioConfig:
         ntfy_topic=ntfy_topic,
         ntfy_server=ntfy_server.strip(),
         gotify=gotify,
+        accounts=accounts,
         thresholds=thresholds,
         groups=groups,
         lots=lots,
@@ -360,6 +399,16 @@ def save_portfolio(config: PortfolioConfig, path: Path) -> None:
             "re_alert_additional_drop_percent": config.thresholds.re_alert_additional_drop_percent,
             "wash_sale_reminder_days": config.thresholds.wash_sale_reminder_days,
         },
+        **(
+            {
+                "accounts": {
+                    name: {"type": acct.type.value}
+                    for name, acct in config.accounts.items()
+                }
+            }
+            if config.accounts
+            else {}
+        ),
         "groups": {
             name: {
                 "identical": list(group.identical),

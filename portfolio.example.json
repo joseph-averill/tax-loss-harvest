@@ -14,6 +14,12 @@
     "re_alert_additional_drop_percent": 5.0,
     "wash_sale_reminder_days": 1
   },
+  "accounts": {
+    "fidelity_taxable": { "type": "taxable" },
+    "schwab_joint": { "type": "taxable" },
+    "vanguard_ira": { "type": "ira" },
+    "work_401k": { "type": "401k" }
+  },
   "groups": {
     "intl_total": {
       "identical": ["VXUS", "VTIAX"],
@@ -27,7 +33,7 @@
   "lots": [
     {
       "id": "lot_01",
-      "account": "taxable",
+      "account": "fidelity_taxable",
       "ticker": "VXUS",
       "group": "intl_total",
       "purchase_date": "2026-04-15",
@@ -36,7 +42,7 @@
     },
     {
       "id": "lot_02",
-      "account": "taxable",
+      "account": "schwab_joint",
       "ticker": "VTI",
       "group": "us_total",
       "purchase_date": "2025-03-10",
@@ -49,7 +55,7 @@
       "type": "buy_or_drip",
       "group": "intl_total",
       "ticker": "VXUS",
-      "account": "ira",
+      "account": "vanguard_ira",
       "date": "2026-09-22"
     },
     {
@@ -57,7 +63,7 @@
       "group": "intl_total",
       "ticker": "VXUS",
       "replacement_ticker": "IXUS",
-      "account": "taxable",
+      "account": "fidelity_taxable",
       "date": "2026-10-01"
     }
   ]
