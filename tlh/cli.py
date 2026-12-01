@@ -235,6 +235,31 @@ def _cmd_add_lot(args: argparse.Namespace) -> int:
     return 0
 
 
+def _cmd_remove_lot(args: argparse.Namespace) -> int:
+    con = get_console()
+    config_path = Path(args.config).expanduser() if args.config else get_default_config_path()
+    state_path = Path(args.state).expanduser() if args.state else get_default_state_path()
+
+    config = load_portfolio(config_path)
+    target_idx = next((i for i, lot in enumerate(config.lots) if lot.id == args.lot_id), None)
+    if target_idx is None:
+        raise ConfigError(f"Lot {args.lot_id!r} not found in {config_path}")
+
+    removed = config.lots.pop(target_idx)
+    save_portfolio(config, config_path)
+
+    state = load_state(state_path)
+    if removed.id in state.alerts:
+        state.alerts.pop(removed.id, None)
+        save_state(state, state_path)
+
+    con.print(
+        f"[bold green]Removed lot {removed.id}:[/bold green] "
+        f"{removed.shares:g} {removed.ticker} ({removed.account})"
+    )
+    return 0
+
+
 def _cmd_log_activity(args: argparse.Namespace) -> int:
     config_path = Path(args.config).expanduser() if args.config else get_default_config_path()
     config = load_portfolio(config_path)
@@ -428,6 +453,12 @@ def build_parser() -> argparse.ArgumentParser:
     p_add.add_argument("--shares", required=True, type=float, help="Number of shares")
     p_add.add_argument("--cost-basis", required=True, type=float, help="Cost basis per share in USD")
 
+    # remove-lot
+    p_rm = subparsers.add_parser("remove-lot", help="Remove a tax lot by ID from portfolio.json (without logging a loss sale)")
+    p_rm.add_argument("lot_id", help="ID of the lot to remove (e.g. lot_01)")
+    p_rm.add_argument("--config", help="Path to portfolio.json")
+    p_rm.add_argument("--state", help="Path to state.json")
+
     # log-activity
     p_act = subparsers.add_parser("log-activity", help="Log a buy/DRIP or loss sale in activity_log")
     p_act.add_argument("--config", help="Path to portfolio.json")
@@ -520,6 +551,8 @@ def run_cli(
             return _cmd_check_or_status(args, is_status_only=True, price_provider=provider)
         if args.command == "add-lot":
             return _cmd_add_lot(args)
+        if args.command == "remove-lot":
+            return _cmd_remove_lot(args)
         if args.command == "log-activity":
             return _cmd_log_activity(args)
         if args.command == "harvest":

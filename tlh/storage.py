@@ -60,17 +60,7 @@ DEFAULT_EXAMPLE_PORTFOLIO: dict[str, Any] = {
             "partners": ["ITOT", "SCHB"],
         },
     },
-    "lots": [
-        {
-            "id": "lot_01",
-            "account": "taxable",
-            "ticker": "VXUS",
-            "group": "intl_total",
-            "purchase_date": "2026-04-15",
-            "shares": 150.0,
-            "cost_basis_per_share": 64.20,
-        },
-    ],
+    "lots": [],
     "activity_log": [],
 }
 

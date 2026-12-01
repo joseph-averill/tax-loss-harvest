@@ -30,10 +30,11 @@ def test_example_portfolio_file_is_valid() -> None:
     assert len(cfg.activity_log) == 2
 
 
-def test_init_and_no_overwrite_without_force(tmp_path: Path) -> None:
+def test_init_creates_empty_lots_and_no_overwrite_without_force(tmp_path: Path) -> None:
     config_path = tmp_path / "portfolio.json"
     assert run_cli(["init", "--config", str(config_path)]) == 0
     assert config_path.exists()
+    assert load_portfolio(config_path).lots == []
 
     # Refuses overwrite without --force
     assert run_cli(["init", "--config", str(config_path)]) == 1
@@ -78,7 +79,29 @@ def test_cli_add_lot_log_activity_check_and_harvest_workflow(
 
     assert run_cli(["init", "--config", str(config_path)]) == 0
 
-    # Add a second taxable lot (VTI)
+    # Add two taxable lots (VXUS and VTI)
+    assert (
+        run_cli(
+            [
+                "add-lot",
+                "--config",
+                str(config_path),
+                "--account",
+                "taxable",
+                "--ticker",
+                "VXUS",
+                "--group",
+                "intl_total",
+                "--date",
+                "2026-04-15",
+                "--shares",
+                "150",
+                "--cost-basis",
+                "64.20",
+            ]
+        )
+        == 0
+    )
     rc = run_cli(
         [
             "add-lot",
@@ -242,6 +265,28 @@ def test_partial_harvest_reduces_lot_shares(tmp_path: Path) -> None:
     config_path = tmp_path / "portfolio.json"
     state_path = tmp_path / "state.json"
     assert run_cli(["init", "--config", str(config_path)]) == 0
+    assert (
+        run_cli(
+            [
+                "add-lot",
+                "--config",
+                str(config_path),
+                "--account",
+                "taxable",
+                "--ticker",
+                "VXUS",
+                "--group",
+                "intl_total",
+                "--date",
+                "2026-04-15",
+                "--shares",
+                "150",
+                "--cost-basis",
+                "64.20",
+            ]
+        )
+        == 0
+    )
 
     rc = run_cli(
         [
@@ -264,6 +309,59 @@ def test_partial_harvest_reduces_lot_shares(tmp_path: Path) -> None:
     assert len(cfg.lots) == 1
     assert cfg.lots[0].id == "lot_01"
     assert cfg.lots[0].shares == pytest.approx(100.0)
+
+
+def test_remove_lot_deletes_lot_and_clears_alert_state(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    config_path = tmp_path / "portfolio.json"
+    state_path = tmp_path / "state.json"
+    assert run_cli(["init", "--config", str(config_path)]) == 0
+    assert (
+        run_cli(
+            [
+                "add-lot",
+                "--config",
+                str(config_path),
+                "--account",
+                "taxable",
+                "--ticker",
+                "VXUS",
+                "--group",
+                "intl_total",
+                "--date",
+                "2026-04-15",
+                "--shares",
+                "150",
+                "--cost-basis",
+                "64.20",
+            ]
+        )
+        == 0
+    )
+
+    # Trigger an alert so lot_01 is recorded in state.json
+    monkeypatch.setenv("TLH_NTFY_TOPIC", "secret-topic")
+    mock_resp = MagicMock()
+    mock_resp.raise_for_status.return_value = None
+    with patch("tlh.notify.requests.post", return_value=mock_resp):
+        assert (
+            run_cli(
+                ["check", "--config", str(config_path), "--state", str(state_path), "--date", "2026-11-30"],
+                price_provider=FakePriceProvider({"VXUS": 58.0}),
+            )
+            == 0
+        )
+    assert "lot_01" in load_state(state_path).alerts
+
+    # Remove lot_01 -> gone from portfolio.json AND state.json
+    assert run_cli(["remove-lot", "lot_01", "--config", str(config_path), "--state", str(state_path)]) == 0
+    assert load_portfolio(config_path).lots == []
+    assert "lot_01" not in load_state(state_path).alerts
+
+    # Removing non-existent lot returns error exit code 1
+    assert run_cli(["remove-lot", "lot_99", "--config", str(config_path), "--state", str(state_path)]) == 1
 
 
 def test_notify_rejects_placeholder_topic_when_not_dry_run() -> None:
@@ -315,7 +413,29 @@ def test_multiple_named_taxable_and_401k_accounts_workflow(
         == 1
     )
 
-    # Add taxable lots in two separate named taxable accounts + a 401k blocker lot
+    # Add taxable lots in two separate named taxable accounts + a VXUS lot + a 401k blocker lot
+    assert (
+        run_cli(
+            [
+                "add-lot",
+                "--config",
+                str(config_path),
+                "--account",
+                "taxable",
+                "--ticker",
+                "VXUS",
+                "--group",
+                "intl_total",
+                "--date",
+                "2026-04-15",
+                "--shares",
+                "150",
+                "--cost-basis",
+                "64.20",
+            ]
+        )
+        == 0
+    )
     assert (
         run_cli(
             [

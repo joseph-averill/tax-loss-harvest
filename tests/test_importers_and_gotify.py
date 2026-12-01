@@ -111,6 +111,28 @@ class TestGotifyNotifications:
         config_path = tmp_path / "portfolio.json"
         state_path = tmp_path / "state.json"
         assert run_cli(["init", "--config", str(config_path)]) == 0
+        assert (
+            run_cli(
+                [
+                    "add-lot",
+                    "--config",
+                    str(config_path),
+                    "--account",
+                    "taxable",
+                    "--ticker",
+                    "VXUS",
+                    "--group",
+                    "intl_total",
+                    "--date",
+                    "2026-04-15",
+                    "--shares",
+                    "150",
+                    "--cost-basis",
+                    "64.20",
+                ]
+            )
+            == 0
+        )
 
         # Harvest lot_01 on 2026-11-01 into IXUS -> active 30-day wash-sale window until 2026-12-02
         assert (
@@ -200,7 +222,29 @@ class TestBrokerageCsvImporters:
         config_path = tmp_path / "portfolio.json"
         assert run_cli(["init", "--config", str(config_path)]) == 0
 
-        # Add an IRA lot that MUST stay untouched when syncing taxable account
+        # Add an existing taxable VXUS lot (lot_01) and an IRA lot (lot_02) that MUST stay untouched
+        assert (
+            run_cli(
+                [
+                    "add-lot",
+                    "--config",
+                    str(config_path),
+                    "--account",
+                    "taxable",
+                    "--ticker",
+                    "VXUS",
+                    "--group",
+                    "intl_total",
+                    "--date",
+                    "2026-04-15",
+                    "--shares",
+                    "150",
+                    "--cost-basis",
+                    "64.20",
+                ]
+            )
+            == 0
+        )
         assert (
             run_cli(
                 [
@@ -341,6 +385,28 @@ class TestBrokerageCsvImporters:
     def test_append_mode_deduplicates_without_removing_existing_lots(self, tmp_path: Path) -> None:
         config_path = tmp_path / "portfolio.json"
         assert run_cli(["init", "--config", str(config_path)]) == 0
+        assert (
+            run_cli(
+                [
+                    "add-lot",
+                    "--config",
+                    str(config_path),
+                    "--account",
+                    "taxable",
+                    "--ticker",
+                    "VXUS",
+                    "--group",
+                    "intl_total",
+                    "--date",
+                    "2026-04-15",
+                    "--shares",
+                    "150",
+                    "--cost-basis",
+                    "64.20",
+                ]
+            )
+            == 0
+        )
 
         csv_path = tmp_path / "lots.csv"
         csv_path.write_text(

@@ -59,6 +59,7 @@ pip install -e ".[dev]"
 | `tlh check [--dry-run] [--date YYYY-MM-DD]` | Fetch closing prices, evaluate lots, send grouped Gotify / `ntfy.sh` alert, update `state.json` |
 | `tlh status [--date YYYY-MM-DD]` | Print read-only status of all lots and active 30-day wash-sale windows |
 | `tlh add-lot --account ... --ticker ... --group ... --date ... --shares ... --cost-basis ...` | Validate and append a tax lot (taxable or non-taxable blocker) |
+| `tlh remove-lot <lot_id>` | Remove a lot by ID from `portfolio.json` (and clear its alert state) |
 | `tlh log-activity --type buy_or_drip\|loss_sale --group ... --ticker ... --account ...` | Log a DRIP, IRA buy, or external loss sale in `activity_log` |
 | `tlh harvest <lot_id> [--shares N] [--replacement TICKER ...]` | Record a loss sale in `activity_log`, update/remove the lot, clear cooldown, and optionally add the replacement lot |
 
