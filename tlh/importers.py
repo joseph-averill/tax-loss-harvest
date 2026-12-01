@@ -132,6 +132,8 @@ _EXCLUDE_ACTION_PATTERNS = (
     re.compile(r"\bsweep\b", re.IGNORECASE),
     re.compile(r"\btransfer\b", re.IGNORECASE),
     re.compile(r"\bwithdrawal\b", re.IGNORECASE),
+)
+_NON_BUY_ACTION_PATTERNS = (
     re.compile(r"\bfee\b", re.IGNORECASE),
     re.compile(r"\binterest\b", re.IGNORECASE),
 )
@@ -507,7 +509,7 @@ def apply_csv_import(
 
 
 def _is_buy_or_drip_action(action_text: str, desc_text: str = "") -> bool:
-    """Return True if a brokerage transaction action represents a buy or dividend reinvestment."""
+    """Return True if a brokerage transaction action represents a buy or dividend/interest reinvestment."""
     action_clean = action_text.strip()
     if not action_clean:
         return False
@@ -517,6 +519,10 @@ def _is_buy_or_drip_action(action_text: str, desc_text: str = "") -> bool:
     for pat in _BUY_ACTION_PATTERNS:
         if pat.search(action_clean):
             return True
+    # Standalone fee/interest payouts without a buy/reinvest keyword are not acquisitions
+    for non_buy in _NON_BUY_ACTION_PATTERNS:
+        if non_buy.search(action_clean):
+            return False
     # Some exports put "Reinvestment" or "Buy" only in Transaction Description
     if desc_text:
         for excl in _EXCLUDE_ACTION_PATTERNS:

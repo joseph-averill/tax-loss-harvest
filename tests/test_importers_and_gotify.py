@@ -719,3 +719,23 @@ class TestActivityHistoryImporters:
             ("loss_sale", "taxable", "VXUS", "2026-11-10"),
             ("buy_or_drip", "ira", "VTI", "2026-11-25"),
         ]
+
+    def test_activity_parser_captures_interest_reinvestments_and_no_fee_purchases(
+        self,
+        tmp_path: Path,
+    ) -> None:
+        csv_path = tmp_path / "bond_and_etf_tx.csv"
+        csv_path.write_text(
+            "Trade Date,Action,Description,Symbol,Shares\n"
+            "2026-11-20,Reinvest Interest,Bond Interest Reinvestment,VXUS,1.25\n"
+            "2026-11-18,Purchase - No Fee,Commission Free Buy,VTI,2.0\n"
+            "2026-11-15,Interest,Cash Interest Payment,VXUS,0\n"
+            "2026-11-12,Account Fee,Annual Maintenance Fee,VXUS,\n"
+            "2026-11-10,Sell,Sell Shares,VXUS,-5.0\n",
+            encoding="utf-8",
+        )
+        parsed = parse_activity_csv(csv_path)
+        assert [(r.ticker, r.date.isoformat()) for r in parsed.rows] == [
+            ("VXUS", "2026-11-20"),
+            ("VTI", "2026-11-18"),
+        ]
