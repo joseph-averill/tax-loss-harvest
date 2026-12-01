@@ -94,7 +94,7 @@ def _cmd_check_or_status(
     prices = price_provider.get_latest_closes(tickers) if tickers else {}
 
     evaluations = evaluate_portfolio(config, prices, state, as_of_date)
-    render_lot_report(evaluations, as_of_date, console=con)
+    render_lot_report(evaluations, as_of_date, show_all=args.all, console=con)
 
     if is_status_only:
         windows = get_active_wash_windows(config, as_of_date)
@@ -435,12 +435,14 @@ def build_parser() -> argparse.ArgumentParser:
     p_check.add_argument("--state", help="Path to state.json")
     p_check.add_argument("--dry-run", action="store_true", help="Print alerts without sending or updating state.json")
     p_check.add_argument("--date", help="Override evaluation date (YYYY-MM-DD)")
+    p_check.add_argument("--all", action="store_true", help="Show all lots including BELOW_THRESHOLD gain lots")
 
     # status
     p_status = subparsers.add_parser("status", help="Show read-only status of all lots and wash-sale windows")
     p_status.add_argument("--config", help="Path to portfolio.json")
     p_status.add_argument("--state", help="Path to state.json")
     p_status.add_argument("--date", help="Override evaluation date (YYYY-MM-DD)")
+    p_status.add_argument("--all", action="store_true", help="Show all lots including BELOW_THRESHOLD gain lots")
 
     # add-lot
     p_add = subparsers.add_parser("add-lot", help="Add a tax lot (taxable or non-taxable wash-sale blocker)")

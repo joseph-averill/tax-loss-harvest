@@ -583,3 +583,85 @@ def test_multiple_named_taxable_and_401k_accounts_workflow(
         assert run_cli(["test-notify", "--config", str(config_path)]) == 0
         assert mock_post.call_count == 1
         assert mock_post.call_args.kwargs["json"]["title"] == "TLH Test Notification"
+
+
+def test_status_hides_below_threshold_gains_by_default_and_shows_with_all(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    config_path = tmp_path / "portfolio.json"
+    state_path = tmp_path / "state.json"
+    assert run_cli(["init", "--config", str(config_path)]) == 0
+
+    # lot_01: VTI gain (hidden by default)
+    assert (
+        run_cli(
+            [
+                "add-lot",
+                "--config",
+                str(config_path),
+                "--account",
+                "taxable",
+                "--ticker",
+                "VTI",
+                "--group",
+                "us_total",
+                "--date",
+                "2023-01-10",
+                "--shares",
+                "10",
+                "--cost-basis",
+                "200.0",
+            ]
+        )
+        == 0
+    )
+    # lot_02: VXUS small loss below threshold (STILL visible by default!)
+    assert (
+        run_cli(
+            [
+                "add-lot",
+                "--config",
+                str(config_path),
+                "--account",
+                "taxable",
+                "--ticker",
+                "VXUS",
+                "--group",
+                "intl_total",
+                "--date",
+                "2026-08-01",
+                "--shares",
+                "5",
+                "--cost-basis",
+                "65.0",
+            ]
+        )
+        == 0
+    )
+    capsys.readouterr()
+
+    provider = FakePriceProvider({"VTI": 300.0, "VXUS": 62.0})
+    assert (
+        run_cli(
+            ["status", "--config", str(config_path), "--state", str(state_path), "--date", "2026-11-30"],
+            price_provider=provider,
+        )
+        == 0
+    )
+    default_out = capsys.readouterr().out
+    assert "lot_02" in default_out
+    assert "lot_01" not in default_out
+    assert "1 gain lot hidden (--all)" in default_out
+
+    assert (
+        run_cli(
+            ["status", "--all", "--config", str(config_path), "--state", str(state_path), "--date", "2026-11-30"],
+            price_provider=provider,
+        )
+        == 0
+    )
+    all_out = capsys.readouterr().out
+    assert "lot_01" in all_out
+    assert "lot_02" in all_out
+    assert "hidden" not in all_out

@@ -72,6 +72,7 @@ def _format_term(ev: LotEvaluation) -> str:
 def render_lot_report(
     evaluations: list[LotEvaluation],
     as_of_date: date,
+    show_all: bool = False,
     console: Console | None = None,
 ) -> None:
     """Render the evaluated portfolio lots as a responsive Rich table."""
@@ -79,6 +80,34 @@ def render_lot_report(
     title = f"TLH Report ({as_of_date.isoformat()})"
     if not evaluations:
         con.print(Panel("No lots configured.", title=title, box=box.ROUNDED))
+        return
+
+    def _is_below_threshold_gain(ev: LotEvaluation) -> bool:
+        return (
+            ev.status == LotStatus.BELOW_THRESHOLD
+            and ev.unrealized_pnl is not None
+            and ev.unrealized_pnl >= 0.0
+        )
+
+    if show_all:
+        visible = evaluations
+        hidden_gains = 0
+    else:
+        visible = [ev for ev in evaluations if not _is_below_threshold_gain(ev)]
+        hidden_gains = len(evaluations) - len(visible)
+
+    if not visible:
+        noun = "lot" if hidden_gains == 1 else "lots"
+        con.print(
+            Panel(
+                Text(
+                    f"No losing or actionable lots ({hidden_gains} gain {noun} hidden — pass --all to show).",
+                    style="dim",
+                ),
+                title=title,
+                box=box.ROUNDED,
+            )
+        )
         return
 
     if con.width >= _WIDE_THRESHOLD:
@@ -100,7 +129,7 @@ def render_lot_report(
         table.add_column("Status", no_wrap=True)
         table.add_column("Details", overflow="fold")
 
-        for ev in evaluations:
+        for ev in visible:
             lot = ev.lot
             price_str = f"${ev.current_price:,.2f}" if ev.current_price is not None else "n/a"
             status_text = Text(ev.status.value, style=_STATUS_STYLES.get(ev.status, ""))
@@ -132,7 +161,7 @@ def render_lot_report(
         table.add_column("Status", no_wrap=True)
         table.add_column("Details", overflow="fold")
 
-        for ev in evaluations:
+        for ev in visible:
             lot = ev.lot
             lot_cell = Text()
             lot_cell.append(f"{lot.ticker}", style="bold")
@@ -167,6 +196,10 @@ def render_lot_report(
     summary.append(f"{len(blocked)} wash-blocked", style="bold red" if blocked else "dim")
     summary.append("  |  ", style="dim")
     summary.append(f"{len(cooldown)} cooldown", style="yellow" if cooldown else "dim")
+    if hidden_gains > 0:
+        noun = "lot" if hidden_gains == 1 else "lots"
+        summary.append("  |  ", style="dim")
+        summary.append(f"{hidden_gains} gain {noun} hidden (--all)", style="dim")
     con.print(summary)
 
 
