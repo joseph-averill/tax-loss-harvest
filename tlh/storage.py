@@ -544,3 +544,39 @@ def generate_next_lot_id(lots: list[TaxLot]) -> str:
     while f"lot_{candidate_num:02d}" in existing:
         candidate_num += 1
     return f"lot_{candidate_num:02d}"
+
+
+class JsonPortfolioStore:
+    """JSON file adapter implementing the `PortfolioStore` port."""
+
+    def __init__(self, path: Path) -> None:
+        self.path = path
+
+    @property
+    def location(self) -> str:
+        return str(self.path)
+
+    def load(self) -> PortfolioConfig:
+        return load_portfolio(self.path)
+
+    def save(self, config: PortfolioConfig) -> None:
+        save_portfolio(config, self.path)
+
+    def init(self, force: bool = False) -> str:
+        return str(init_portfolio_file(self.path, force=force))
+
+
+class JsonStateStore:
+    """JSON file adapter implementing the `StateStore` port."""
+
+    def __init__(self, path: Path) -> None:
+        self.path = path
+
+    def load(self) -> State:
+        return load_state(self.path)
+
+    def save(self, state: State) -> None:
+        save_state(state, self.path)
+
+    def exists(self) -> bool:
+        return self.path.exists()

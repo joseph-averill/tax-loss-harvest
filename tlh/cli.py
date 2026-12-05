@@ -1,63 +1,50 @@
-"""Command-line interface for the Local Tax-Loss Harvesting (TLH) Reminder CLI."""
+"""Command-line interface (driving adapter & composition root) for TLH."""
 
 from __future__ import annotations
 
 import argparse
-import math
-import sys
 from collections.abc import Sequence
 from datetime import date
 from pathlib import Path
 
+from tlh.app import (
+    NotifierInput,
+    add_account,
+    add_lot,
+    import_activity,
+    import_lots,
+    log_activity,
+    record_harvest,
+    remove_lot,
+    run_check,
+    run_test_notify,
+)
 from tlh.display import (
     get_console,
     render_active_wash_windows,
     render_activity_import_report,
     render_aggregate_report,
+    render_dry_run_notification,
     render_import_report,
     render_lot_report,
-)
-from tlh.engine import (
-    aggregate_key,
-    apply_state_updates,
-    evaluate_aggregates,
-    evaluate_portfolio,
-    filter_due_wash_sale_warnings,
-    get_active_wash_sale_warnings,
-    get_active_wash_windows,
-    resolve_identical_set,
-    summarize_losing_positions,
 )
 from tlh.importers import (
     BrokerFormat,
     ImportMode,
     SyncScope,
-    apply_activity_import,
-    apply_csv_import,
     parse_activity_csv,
     parse_brokerage_csv,
 )
-from tlh.models import (
-    AccountConfig,
-    AccountType,
-    ActivityEntry,
-    ActivityType,
-    LotStatus,
-    PortfolioConfig,
-    TaxLot,
-)
-from tlh.notify import NotifyError, dispatch_alerts, format_alert_message
-from tlh.prices import PriceProvider, YFinancePriceProvider
+from tlh.models import AccountType, ActivityType
+from tlh.notify import NotifyError, build_notifier
+from tlh.ports import Notifier, PortfolioStore, PriceProvider, StateStore
+from tlh.prices import YFinancePriceProvider
 from tlh.storage import (
     ConfigError,
-    generate_next_lot_id,
+    JsonPortfolioStore,
+    JsonStateStore,
     get_default_config_path,
     get_default_state_path,
-    init_portfolio_file,
-    load_portfolio,
-    load_state,
-    save_portfolio,
-    save_state,
 )
 
 
@@ -70,11 +57,32 @@ def _parse_cli_date(value: str | None) -> date:
         raise SystemExit(f"Invalid --date {value!r}; expected YYYY-MM-DD") from exc
 
 
-def _cmd_init(args: argparse.Namespace) -> int:
+def _resolve_portfolio_store(
+    args: argparse.Namespace,
+    injected: PortfolioStore | None,
+) -> PortfolioStore:
+    if injected is not None:
+        return injected
+    config_arg = getattr(args, "config", None)
+    path = Path(config_arg).expanduser() if config_arg else get_default_config_path()
+    return JsonPortfolioStore(path)
+
+
+def _resolve_state_store(
+    args: argparse.Namespace,
+    injected: StateStore | None,
+) -> StateStore:
+    if injected is not None:
+        return injected
+    state_arg = getattr(args, "state", None)
+    path = Path(state_arg).expanduser() if state_arg else get_default_state_path()
+    return JsonStateStore(path)
+
+
+def _cmd_init(args: argparse.Namespace, portfolio_store: PortfolioStore) -> int:
     con = get_console()
-    config_path = Path(args.config).expanduser() if args.config else get_default_config_path()
     try:
-        created = init_portfolio_file(config_path, force=args.force)
+        created = portfolio_store.init(force=args.force)
     except FileExistsError as exc:
         get_console(stderr=True).print(f"[bold red]Error:[/bold red] {exc}")
         return 1
@@ -88,191 +96,137 @@ def _cmd_init(args: argparse.Namespace) -> int:
 
 def _cmd_check_or_status(
     args: argparse.Namespace,
+    *,
     is_status_only: bool,
+    portfolio_store: PortfolioStore,
+    state_store: StateStore,
     price_provider: PriceProvider,
+    notifier: NotifierInput,
 ) -> int:
     con = get_console()
-    config_path = Path(args.config).expanduser() if args.config else get_default_config_path()
-    state_path = Path(args.state).expanduser() if args.state else get_default_state_path()
     as_of_date = _parse_cli_date(args.date)
+    dry_run = False if is_status_only else bool(args.dry_run)
 
-    config = load_portfolio(config_path)
-    state = load_state(state_path)
+    result = run_check(
+        portfolio_store=portfolio_store,
+        state_store=state_store,
+        price_provider=price_provider,
+        as_of_date=as_of_date,
+        notifier=notifier,
+        is_status_only=is_status_only,
+        dry_run=dry_run,
+    )
 
-    tickers = sorted({lot.ticker for lot in config.lots})
-    prices = price_provider.get_latest_closes(tickers) if tickers else {}
-
-    evaluations = evaluate_portfolio(config, prices, state, as_of_date)
-    aggregates = evaluate_aggregates(config, evaluations, state, as_of_date)
-    position_summaries = summarize_losing_positions(config, evaluations, aggregates, as_of_date)
-    render_lot_report(evaluations, as_of_date, show_all=args.all, console=con)
-    render_aggregate_report(position_summaries, console=con)
+    render_lot_report(result.evaluations, as_of_date, show_all=args.all, console=con)
+    render_aggregate_report(result.position_summaries, console=con)
 
     if is_status_only:
-        windows = get_active_wash_windows(config, as_of_date)
-        render_active_wash_windows(windows, console=con)
+        render_active_wash_windows(result.active_wash_windows, console=con)
         return 0
 
-    alertable = [ev for ev in evaluations if ev.status == LotStatus.ALERTABLE]
-    alertable_aggregates = [agg for agg in aggregates if agg.status == LotStatus.ALERTABLE]
-    active_warnings = get_active_wash_sale_warnings(
-        config, evaluations, as_of_date, aggregates=aggregates
-    )
-    due_warnings = filter_due_wash_sale_warnings(active_warnings, state, config.thresholds, as_of_date)
-
-    has_harvests = bool(alertable or alertable_aggregates)
-    reminded_warnings = active_warnings if has_harvests else due_warnings
-    if has_harvests or due_warnings:
-        title, body = format_alert_message(
-            alertable=alertable,
-            as_of_date=as_of_date,
-            wash_warnings=reminded_warnings,
-            alertable_aggregates=alertable_aggregates,
-        )
-        providers = dispatch_alerts(
-            config=config,
-            title=title,
-            body=body,
-            dry_run=args.dry_run,
-        )
-        if providers:
+    if result.notification is not None:
+        if dry_run:
+            targets = result.notification_targets or [
+                "<none configured — configure Gotify or ntfy.sh>"
+            ]
+            render_dry_run_notification(
+                targets=targets,
+                title=result.notification.title,
+                body=result.notification.body,
+                console=con,
+            )
+        elif result.sent_providers:
             parts: list[str] = []
-            if alertable:
-                parts.append(f"{len(alertable)} harvestable lot(s)")
-            if alertable_aggregates:
-                parts.append(f"{len(alertable_aggregates)} aggregated bundle(s)")
-            if reminded_warnings:
-                parts.append(f"{len(reminded_warnings)} wash-sale warning(s)")
+            if result.alertable:
+                parts.append(f"{len(result.alertable)} harvestable lot(s)")
+            if result.alertable_aggregates:
+                parts.append(f"{len(result.alertable_aggregates)} aggregated bundle(s)")
+            if result.reminded_warnings:
+                parts.append(f"{len(result.reminded_warnings)} wash-sale warning(s)")
             con.print(
-                f"[bold green]Sent notification ({', '.join(parts)}) via:[/bold green] {', '.join(providers)}."
+                f"[bold green]Sent notification ({', '.join(parts)}) via:[/bold green] "
+                f"{', '.join(result.sent_providers)}."
             )
     else:
         con.print("[dim]No new harvest alerts or wash-sale warnings triggered.[/dim]")
 
-    if not args.dry_run:
-        next_state = apply_state_updates(
-            state=state,
-            evaluations=evaluations,
-            as_of_date=as_of_date,
-            reminded_warnings=reminded_warnings,
-            active_warnings=active_warnings,
-            aggregates=aggregates,
-        )
-        save_state(next_state, state_path)
-    else:
+    if dry_run:
         con.print("[yellow](Dry run: state.json was not modified.)[/yellow]")
 
     return 0
 
 
-def _validate_account_name(config: PortfolioConfig, account_name: str) -> str:
-    cleaned = account_name.strip()
-    if not cleaned:
-        raise ConfigError("--account must be a non-empty string")
-    if config.accounts and cleaned not in config.accounts:
-        raise ConfigError(
-            f"Account {cleaned!r} is not defined in accounts "
-            f"(available: {', '.join(sorted(config.accounts))}). "
-            f"Add it first with: tlh add-account {cleaned} --type taxable|ira|roth_ira|401k|roth_401k|hsa|tax_advantaged"
-        )
-    return cleaned
-
-
-def _cmd_add_account(args: argparse.Namespace) -> int:
+def _cmd_add_account(args: argparse.Namespace, portfolio_store: PortfolioStore) -> int:
     con = get_console()
-    config_path = Path(args.config).expanduser() if args.config else get_default_config_path()
-    config = load_portfolio(config_path)
-
-    name = args.name.strip()
-    if not name:
-        raise ConfigError("Account name must be non-empty")
-    if name in config.accounts and not args.force:
-        raise ConfigError(f"Account {name!r} already exists (type={config.accounts[name].type.value}). Use --force to update.")
-
-    acct_type = AccountType(args.type)
-    config.accounts[name] = AccountConfig(type=acct_type)
-    save_portfolio(config, config_path)
-    con.print(f"[bold green]Saved account {name!r}[/bold green] (type={acct_type.value}) in {config_path}.")
+    name, acct_type = add_account(
+        portfolio_store=portfolio_store,
+        name=args.name,
+        account_type=AccountType(args.type),
+        force=args.force,
+    )
+    con.print(
+        f"[bold green]Saved account {name!r}[/bold green] (type={acct_type.value}) "
+        f"in {portfolio_store.location}."
+    )
     return 0
 
 
-def _cmd_test_notify(args: argparse.Namespace) -> int:
+def _cmd_test_notify(
+    args: argparse.Namespace,
+    portfolio_store: PortfolioStore,
+    notifier: NotifierInput,
+) -> int:
     con = get_console()
-    config_path = Path(args.config).expanduser() if args.config else get_default_config_path()
-    config = load_portfolio(config_path)
-
-    title = "TLH Test Notification"
-    body = "Push notifications are configured and working for tax-loss-harvest."
-    providers = dispatch_alerts(
-        config=config,
-        title=title,
-        body=body,
+    result = run_test_notify(
+        portfolio_store=portfolio_store,
+        notifier=notifier,
         dry_run=args.dry_run,
     )
-    if providers:
-        con.print(f"[bold green]Test notification sent via:[/bold green] {', '.join(providers)}.")
-    return 0
-
-
-def _cmd_add_lot(args: argparse.Namespace) -> int:
-    config_path = Path(args.config).expanduser() if args.config else get_default_config_path()
-    config = load_portfolio(config_path)
-
-    account = _validate_account_name(config, args.account)
-    group_name = args.group
-    if group_name not in config.groups:
-        raise ConfigError(f"Group {group_name!r} not found in portfolio.json (available: {', '.join(sorted(config.groups))})")
-
-    ticker = args.ticker.strip().upper()
-    group = config.groups[group_name]
-    if ticker not in group.identical and ticker not in group.partners:
-        raise ConfigError(
-            f"Ticker {ticker!r} is not in group {group_name!r} "
-            f"(identical={list(group.identical)}, partners={list(group.partners)})"
+    if args.dry_run:
+        targets = result.targets or ["<none configured — configure Gotify or ntfy.sh>"]
+        render_dry_run_notification(
+            targets=targets,
+            title=result.message.title,
+            body=result.message.body,
+            console=con,
         )
-
-    if not math.isfinite(args.shares) or args.shares <= 0:
-        raise ConfigError("--shares must be a finite number > 0")
-    if not math.isfinite(args.cost_basis) or args.cost_basis <= 0:
-        raise ConfigError("--cost-basis must be a finite number > 0")
-
-    lot_id = args.id.strip() if args.id else generate_next_lot_id(config.lots)
-    if any(existing.id == lot_id for existing in config.lots):
-        raise ConfigError(f"Lot ID {lot_id!r} already exists")
-
-    new_lot = TaxLot(
-        id=lot_id,
-        account=account,
-        ticker=ticker,
-        group=group_name,
-        purchase_date=_parse_cli_date(args.date),
-        shares=float(args.shares),
-        cost_basis_per_share=float(args.cost_basis),
-    )
-    config.lots.append(new_lot)
-    save_portfolio(config, config_path)
-    print(f"Added lot {new_lot.id}: {new_lot.shares:g} {new_lot.ticker} ({new_lot.account}) @ ${new_lot.cost_basis_per_share:,.2f}")
+    elif result.sent_providers:
+        con.print(
+            f"[bold green]Test notification sent via:[/bold green] "
+            f"{', '.join(result.sent_providers)}."
+        )
     return 0
 
 
-def _cmd_remove_lot(args: argparse.Namespace) -> int:
+def _cmd_add_lot(args: argparse.Namespace, portfolio_store: PortfolioStore) -> int:
+    new_lot = add_lot(
+        portfolio_store=portfolio_store,
+        account=args.account,
+        ticker=args.ticker,
+        group_name=args.group,
+        purchase_date=_parse_cli_date(args.date),
+        shares=args.shares,
+        cost_basis=args.cost_basis,
+        lot_id=args.id,
+    )
+    print(
+        f"Added lot {new_lot.id}: {new_lot.shares:g} {new_lot.ticker} "
+        f"({new_lot.account}) @ ${new_lot.cost_basis_per_share:,.2f}"
+    )
+    return 0
+
+
+def _cmd_remove_lot(
+    args: argparse.Namespace,
+    portfolio_store: PortfolioStore,
+    state_store: StateStore,
+) -> int:
     con = get_console()
-    config_path = Path(args.config).expanduser() if args.config else get_default_config_path()
-    state_path = Path(args.state).expanduser() if args.state else get_default_state_path()
-
-    config = load_portfolio(config_path)
-    target_idx = next((i for i, lot in enumerate(config.lots) if lot.id == args.lot_id), None)
-    if target_idx is None:
-        raise ConfigError(f"Lot {args.lot_id!r} not found in {config_path}")
-
-    removed = config.lots.pop(target_idx)
-    save_portfolio(config, config_path)
-
-    state = load_state(state_path)
-    if removed.id in state.alerts:
-        state.alerts.pop(removed.id, None)
-        save_state(state, state_path)
-
+    removed = remove_lot(
+        portfolio_store=portfolio_store,
+        state_store=state_store,
+        lot_id=args.lot_id,
+    )
     con.print(
         f"[bold green]Removed lot {removed.id}:[/bold green] "
         f"{removed.shares:g} {removed.ticker} ({removed.account})"
@@ -280,211 +234,61 @@ def _cmd_remove_lot(args: argparse.Namespace) -> int:
     return 0
 
 
-def _cmd_log_activity(args: argparse.Namespace) -> int:
-    config_path = Path(args.config).expanduser() if args.config else get_default_config_path()
-    config = load_portfolio(config_path)
-
-    account = _validate_account_name(config, args.account)
-    group_name = args.group
-    if group_name not in config.groups:
-        raise ConfigError(f"Group {group_name!r} not found in portfolio.json")
-
-    group = config.groups[group_name]
-    ticker = args.ticker.strip().upper()
-    if ticker not in group.identical and ticker not in group.partners:
-        raise ConfigError(
-            f"Ticker {ticker!r} is not in group {group_name!r} "
-            f"(identical={list(group.identical)}, partners={list(group.partners)})"
-        )
-
-    replacement_ticker = args.replacement.strip().upper() if args.replacement else None
-    if replacement_ticker is not None and (
-        replacement_ticker not in group.identical and replacement_ticker not in group.partners
-    ):
-        raise ConfigError(
-            f"Replacement ticker {replacement_ticker!r} is not in group {group_name!r}"
-        )
-
-    act_type = ActivityType(args.type)
-    entry = ActivityEntry(
-        type=act_type,
-        group=group_name,
-        ticker=ticker,
-        account=account,
-        date=_parse_cli_date(args.date),
-        replacement_ticker=replacement_ticker,
+def _cmd_log_activity(args: argparse.Namespace, portfolio_store: PortfolioStore) -> int:
+    entry = log_activity(
+        portfolio_store=portfolio_store,
+        activity_type=ActivityType(args.type),
+        group_name=args.group,
+        ticker=args.ticker,
+        account=args.account,
+        event_date=_parse_cli_date(args.date),
+        replacement=args.replacement,
     )
-    config.activity_log.append(entry)
-    save_portfolio(config, config_path)
     print(f"Logged {entry.type.value}: {entry.ticker} ({entry.account}) on {entry.date.isoformat()}")
     return 0
 
 
-def _cmd_harvest(args: argparse.Namespace) -> int:
-    config_path = Path(args.config).expanduser() if args.config else get_default_config_path()
-    state_path = Path(args.state).expanduser() if args.state else get_default_state_path()
-    sale_date = _parse_cli_date(args.date)
-
-    config = load_portfolio(config_path)
-    state = load_state(state_path)
-
-    requested_ids: list[str] = list(dict.fromkeys(args.lot_ids))
-    if len(requested_ids) > 1 and args.shares is not None:
-        raise ConfigError("--shares (partial harvest) can only be used with a single lot_id")
-
-    lot_by_id = {lot.id: lot for lot in config.lots}
-    target_lots: list[TaxLot] = []
-    for lot_id in requested_ids:
-        lot = lot_by_id.get(lot_id)
-        if lot is None:
-            raise ConfigError(f"Lot {lot_id!r} not found in {config_path}")
-        if not config.is_taxable_account(lot.account):
-            acct_type = config.get_account_type(lot.account).value
-            raise ConfigError(
-                f"Lot {lot.id!r} is in non-taxable account {lot.account!r} (type={acct_type}) and cannot be harvested"
-            )
-        target_lots.append(lot)
-
-    first_lot = target_lots[0]
-    for lot in target_lots[1:]:
-        if lot.account != first_lot.account or lot.ticker != first_lot.ticker:
-            raise ConfigError(
-                "All lots in a single harvest command must belong to the same account and ticker "
-                f"(got {first_lot.account}/{first_lot.ticker} and {lot.account}/{lot.ticker})"
-            )
-
-    replacement_ticker = args.replacement.strip().upper() if args.replacement else None
-    if replacement_ticker is not None:
-        group = config.groups[first_lot.group]
-        if replacement_ticker not in group.identical and replacement_ticker not in group.partners:
-            raise ConfigError(
-                f"Replacement ticker {replacement_ticker!r} is not in group {first_lot.group!r}"
-            )
-        identical_set = resolve_identical_set(first_lot.ticker, group)
-        if replacement_ticker in identical_set:
-            raise ConfigError(
-                f"Replacement ticker {replacement_ticker!r} is substantially identical to "
-                f"sold ticker {first_lot.ticker!r} and would trigger a wash sale"
-            )
-
-    # Validate optional replacement lot arguments before mutating lots
-    add_replacement_lot = args.replacement_shares is not None or args.replacement_price is not None
-    if add_replacement_lot:
-        if not replacement_ticker:
-            raise ConfigError("--replacement is required when --replacement-shares or --replacement-price is provided")
-        if args.replacement_shares is None or args.replacement_price is None:
-            raise ConfigError("Both --replacement-shares and --replacement-price are required to add a replacement lot")
-        if (
-            not math.isfinite(args.replacement_shares)
-            or not math.isfinite(args.replacement_price)
-            or args.replacement_shares <= 0
-            or args.replacement_price <= 0
-        ):
-            raise ConfigError("--replacement-shares and --replacement-price must be finite numbers > 0")
-
-    # Reserve replacement lot ID before removing sold lots so removed IDs are never reused
-    rep_id = generate_next_lot_id(config.lots) if add_replacement_lot else None
-
-    # Update or remove sold lot(s)
-    if len(target_lots) == 1:
-        lot = first_lot
-        target_idx = next(i for i, existing in enumerate(config.lots) if existing.id == lot.id)
-        sold_shares = lot.shares if args.shares is None else float(args.shares)
-        if not math.isfinite(sold_shares) or sold_shares <= 0 or sold_shares > lot.shares:
-            raise ConfigError(f"--shares must be a finite number > 0 and <= {lot.shares:g}")
-
-        if abs(sold_shares - lot.shares) < 1e-9:
-            config.lots.pop(target_idx)
-            lot_action = f"Removed lot {lot.id} ({lot.shares:g} {lot.ticker})"
-        else:
-            remaining = round(lot.shares - sold_shares, 8)
-            config.lots[target_idx] = TaxLot(
-                id=lot.id,
-                account=lot.account,
-                ticker=lot.ticker,
-                group=lot.group,
-                purchase_date=lot.purchase_date,
-                shares=remaining,
-                cost_basis_per_share=lot.cost_basis_per_share,
-            )
-            lot_action = f"Reduced lot {lot.id} by {sold_shares:g} shares ({remaining:g} remaining)"
-    else:
-        remove_set = set(requested_ids)
-        total_sold = sum(lot.shares for lot in target_lots)
-        config.lots = [lot for lot in config.lots if lot.id not in remove_set]
-        lot_action = (
-            f"Removed {len(target_lots)} lots ({', '.join(requested_ids)}; "
-            f"{total_sold:g} {first_lot.ticker})"
-        )
-
-    # Record loss_sale in activity_log for 30-day wash-sale tracking
-    config.activity_log.append(
-        ActivityEntry(
-            type=ActivityType.LOSS_SALE,
-            group=first_lot.group,
-            ticker=first_lot.ticker,
-            account=first_lot.account,
-            date=sale_date,
-            replacement_ticker=replacement_ticker,
-        )
+def _cmd_harvest(
+    args: argparse.Namespace,
+    portfolio_store: PortfolioStore,
+    state_store: StateStore,
+) -> int:
+    result = record_harvest(
+        portfolio_store=portfolio_store,
+        state_store=state_store,
+        lot_ids=args.lot_ids,
+        sale_date=_parse_cli_date(args.date),
+        shares=args.shares,
+        replacement=args.replacement,
+        replacement_shares=args.replacement_shares,
+        replacement_price=args.replacement_price,
     )
-
-    # Optionally add the replacement lot
-    added_lot_msg = ""
-    if add_replacement_lot:
-        assert rep_id is not None and replacement_ticker is not None
-        config.lots.append(
-            TaxLot(
-                id=rep_id,
-                account=first_lot.account,
-                ticker=replacement_ticker,
-                group=first_lot.group,
-                purchase_date=sale_date,
-                shares=float(args.replacement_shares),
-                cost_basis_per_share=float(args.replacement_price),
-            )
-        )
-        added_lot_msg = f" Added replacement lot {rep_id} ({args.replacement_shares:g} {replacement_ticker} @ ${args.replacement_price:,.2f})."
-
-    save_portfolio(config, config_path)
-
-    state_dirty = False
-    for lot_id in requested_ids:
-        if lot_id in state.alerts:
-            state.alerts.pop(lot_id, None)
-            state_dirty = True
-    agg_k = aggregate_key(first_lot.account, first_lot.ticker)
-    if agg_k in state.alerts:
-        state.alerts.pop(agg_k, None)
-        state_dirty = True
-    if state_dirty:
-        save_state(state, state_path)
-
-    print(f"Harvest recorded on {sale_date.isoformat()}: {lot_action}.{added_lot_msg}")
+    print(f"Harvest recorded on {result.sale_date.isoformat()}: {result.lot_action}.{result.added_lot_msg}")
     return 0
 
 
-def _cmd_import_csv(args: argparse.Namespace) -> int:
+def _cmd_import_csv(
+    args: argparse.Namespace,
+    portfolio_store: PortfolioStore,
+    state_store: StateStore,
+) -> int:
     con = get_console()
-    config_path = Path(args.config).expanduser() if args.config else get_default_config_path()
-    state_path = Path(args.state).expanduser() if args.state else get_default_state_path()
     csv_path = Path(args.csv_file).expanduser()
-
-    config = load_portfolio(config_path)
-    account = _validate_account_name(config, args.account)
     parsed = parse_brokerage_csv(
         csv_path=csv_path,
         broker_format=BrokerFormat(args.format),
         ticker_override=args.ticker,
     )
-    new_lots, report = apply_csv_import(
-        config=config,
+    account, report, total_lots = import_lots(
+        portfolio_store=portfolio_store,
+        state_store=state_store,
         parse_result=parsed,
-        account=account,
+        account=args.account,
         mode=ImportMode(args.mode),
         scope=SyncScope(args.scope),
         ticker_override=args.ticker,
         strict=args.strict,
+        dry_run=args.dry_run,
     )
 
     render_import_report(
@@ -494,55 +298,30 @@ def _cmd_import_csv(args: argparse.Namespace) -> int:
         dry_run=args.dry_run,
         console=con,
     )
-
     if args.dry_run:
         con.print("[yellow](Dry run: portfolio.json was not modified.)[/yellow]")
         return 0
 
-    config.lots = new_lots
-    save_portfolio(config, config_path)
-
-    if report.removed and state_path.exists():
-        state = load_state(state_path)
-        state_dirty = False
-        for removed_lot in report.removed:
-            if removed_lot.id in state.alerts:
-                state.alerts.pop(removed_lot.id, None)
-                state_dirty = True
-            agg_k = aggregate_key(removed_lot.account, removed_lot.ticker)
-            if agg_k in state.alerts:
-                state.alerts.pop(agg_k, None)
-                state_dirty = True
-        if state_dirty:
-            save_state(state, state_path)
-
-    con.print(f"[bold green]Saved {len(config.lots)} total lot(s)[/bold green] to {config_path}.")
+    con.print(f"[bold green]Saved {total_lots} total lot(s)[/bold green] to {portfolio_store.location}.")
     return 0
 
 
-def _cmd_import_activity(args: argparse.Namespace) -> int:
+def _cmd_import_activity(args: argparse.Namespace, portfolio_store: PortfolioStore) -> int:
     con = get_console()
-    config_path = Path(args.config).expanduser() if args.config else get_default_config_path()
     csv_path = Path(args.csv_file).expanduser()
-
-    if args.days is not None and args.days < 0:
-        raise ConfigError("--days must be >= 0")
-
-    config = load_portfolio(config_path)
-    account = _validate_account_name(config, args.account)
-    as_of_date = _parse_cli_date(args.date)
     parsed = parse_activity_csv(
         csv_path=csv_path,
         broker_format=BrokerFormat(args.format),
     )
-    new_log, report = apply_activity_import(
-        config=config,
+    account, report, total_entries = import_activity(
+        portfolio_store=portfolio_store,
         parse_result=parsed,
-        account=account,
+        account=args.account,
         mode=ImportMode(args.mode),
+        as_of_date=_parse_cli_date(args.date),
         days=args.days,
-        as_of_date=as_of_date,
         strict=args.strict,
+        dry_run=args.dry_run,
     )
 
     render_activity_import_report(
@@ -552,15 +331,13 @@ def _cmd_import_activity(args: argparse.Namespace) -> int:
         dry_run=args.dry_run,
         console=con,
     )
-
     if args.dry_run:
         con.print("[yellow](Dry run: portfolio.json was not modified.)[/yellow]")
         return 0
 
-    config.activity_log = new_log
-    save_portfolio(config, config_path)
     con.print(
-        f"[bold green]Saved {len(config.activity_log)} total activity entry/entries[/bold green] to {config_path}."
+        f"[bold green]Saved {total_entries} total activity entry/entries[/bold green] "
+        f"to {portfolio_store.location}."
     )
     return 0
 
@@ -713,34 +490,54 @@ def build_parser() -> argparse.ArgumentParser:
 def run_cli(
     argv: Sequence[str] | None = None,
     price_provider: PriceProvider | None = None,
+    portfolio_store: PortfolioStore | None = None,
+    state_store: StateStore | None = None,
+    notifier: Notifier | None = None,
 ) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
     provider = price_provider if price_provider is not None else YFinancePriceProvider()
+    p_store = _resolve_portfolio_store(args, portfolio_store)
+    s_store = _resolve_state_store(args, state_store)
+    resolved_notifier: NotifierInput = notifier if notifier is not None else build_notifier
 
     try:
         if args.command == "init":
-            return _cmd_init(args)
+            return _cmd_init(args, p_store)
         if args.command == "check":
-            return _cmd_check_or_status(args, is_status_only=False, price_provider=provider)
+            return _cmd_check_or_status(
+                args,
+                is_status_only=False,
+                portfolio_store=p_store,
+                state_store=s_store,
+                price_provider=provider,
+                notifier=resolved_notifier,
+            )
         if args.command == "status":
-            return _cmd_check_or_status(args, is_status_only=True, price_provider=provider)
+            return _cmd_check_or_status(
+                args,
+                is_status_only=True,
+                portfolio_store=p_store,
+                state_store=s_store,
+                price_provider=provider,
+                notifier=resolved_notifier,
+            )
         if args.command == "add-lot":
-            return _cmd_add_lot(args)
+            return _cmd_add_lot(args, p_store)
         if args.command == "remove-lot":
-            return _cmd_remove_lot(args)
+            return _cmd_remove_lot(args, p_store, s_store)
         if args.command == "log-activity":
-            return _cmd_log_activity(args)
+            return _cmd_log_activity(args, p_store)
         if args.command == "harvest":
-            return _cmd_harvest(args)
+            return _cmd_harvest(args, p_store, s_store)
         if args.command == "import-csv":
-            return _cmd_import_csv(args)
+            return _cmd_import_csv(args, p_store, s_store)
         if args.command == "import-activity":
-            return _cmd_import_activity(args)
+            return _cmd_import_activity(args, p_store)
         if args.command == "add-account":
-            return _cmd_add_account(args)
+            return _cmd_add_account(args, p_store)
         if args.command == "test-notify":
-            return _cmd_test_notify(args)
+            return _cmd_test_notify(args, p_store, resolved_notifier)
         parser.error(f"Unknown command: {args.command}")
         return 2
     except (ConfigError, NotifyError) as exc:

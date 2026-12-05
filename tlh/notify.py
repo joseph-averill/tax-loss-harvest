@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+from collections.abc import Sequence
 from datetime import date
 from urllib.parse import urlparse
 
@@ -16,6 +17,7 @@ from tlh.models import (
     PortfolioConfig,
     WashSaleWarning,
 )
+from tlh.ports import NotificationMessage, Notifier
 
 PLACEHOLDER_NTFY_TOPICS = {"", "replace-with-unguessable-topic"}
 PLACEHOLDER_GOTIFY_TOKENS = {"", "replace-with-gotify-app-token"}
@@ -234,6 +236,115 @@ def send_gotify_alert(
     return True
 
 
+class GotifyNotifier:
+    """Gotify HTTP adapter implementing the `Notifier` port."""
+
+    def __init__(self, url: str, token: str, priority: int = 5, timeout: int = 15) -> None:
+        self.url = url
+        self.token = token
+        self.priority = priority
+        self.timeout = timeout
+
+    @property
+    def name(self) -> str:
+        return "gotify"
+
+    def targets(self) -> list[str]:
+        return [f"Gotify ({self.url.rstrip('/')}/message, priority={self.priority})"]
+
+    def send(self, message: NotificationMessage) -> list[str]:
+        send_gotify_alert(
+            url=self.url,
+            token=self.token,
+            title=message.title,
+            body=message.body,
+            priority=self.priority,
+            dry_run=False,
+            timeout=self.timeout,
+        )
+        return [self.name]
+
+
+class NtfyNotifier:
+    """ntfy.sh HTTP adapter implementing the `Notifier` port."""
+
+    def __init__(self, server: str, topic: str, timeout: int = 15) -> None:
+        self.server = server
+        self.topic = topic
+        self.timeout = timeout
+
+    @property
+    def name(self) -> str:
+        return "ntfy"
+
+    def targets(self) -> list[str]:
+        return [f"ntfy.sh ({self.server.rstrip('/')}/<redacted>)"]
+
+    def send(self, message: NotificationMessage) -> list[str]:
+        send_ntfy_alert(
+            server=self.server,
+            topic=self.topic,
+            title=message.title,
+            body=message.body,
+            dry_run=False,
+            timeout=self.timeout,
+        )
+        return [self.name]
+
+
+class CompositeNotifier:
+    """Fans out a notification to one or more underlying `Notifier` adapters."""
+
+    def __init__(self, notifiers: Sequence[Notifier]) -> None:
+        self._notifiers = tuple(notifiers)
+
+    @property
+    def name(self) -> str:
+        return ",".join(n.name for n in self._notifiers) or "none"
+
+    def targets(self) -> list[str]:
+        all_targets: list[str] = []
+        for notifier in self._notifiers:
+            all_targets.extend(notifier.targets())
+        return all_targets
+
+    def send(self, message: NotificationMessage) -> list[str]:
+        if not self._notifiers:
+            raise NotifyError(
+                "No notification provider is configured. Configure Gotify "
+                "(gotify.url + gotify.token or TLH_GOTIFY_URL + TLH_GOTIFY_TOKEN) "
+                "or ntfy.sh (ntfy_topic or TLH_NTFY_TOPIC)."
+            )
+        sent_providers: list[str] = []
+        for notifier in self._notifiers:
+            sent_providers.extend(notifier.send(message))
+        return sent_providers
+
+
+def build_notifier(config: PortfolioConfig, timeout: int = 15) -> CompositeNotifier:
+    """Construct the configured notification adapter(s) from `config` and environment overrides."""
+    notifiers: list[Notifier] = []
+    if is_gotify_configured(config):
+        gotify = resolve_gotify_config(config)
+        notifiers.append(
+            GotifyNotifier(
+                url=gotify.url,
+                token=gotify.token,
+                priority=gotify.priority,
+                timeout=timeout,
+            )
+        )
+    if is_ntfy_configured(config):
+        notifiers.append(
+            NtfyNotifier(
+                server=config.ntfy_server,
+                topic=resolve_ntfy_topic(config),
+                timeout=timeout,
+            )
+        )
+    return CompositeNotifier(notifiers)
+
+
 def dispatch_alerts(
     config: PortfolioConfig,
     title: str,
@@ -245,54 +356,13 @@ def dispatch_alerts(
 
     Returns the list of provider names that actually dispatched notifications.
     """
-    use_gotify = is_gotify_configured(config)
-    use_ntfy = is_ntfy_configured(config)
+    notifier = build_notifier(config, timeout=timeout)
 
     if dry_run:
         from tlh.display import render_dry_run_notification
 
-        targets: list[str] = []
-        if use_gotify:
-            gotify = resolve_gotify_config(config)
-            targets.append(f"Gotify ({gotify.url.rstrip('/')}/message, priority={gotify.priority})")
-        if use_ntfy:
-            targets.append(f"ntfy.sh ({config.ntfy_server.rstrip('/')}/<redacted>)")
-        if not targets:
-            targets.append("<none configured — configure Gotify or ntfy.sh>")
-
+        targets = notifier.targets() or ["<none configured — configure Gotify or ntfy.sh>"]
         render_dry_run_notification(targets=targets, title=title, body=body)
         return []
 
-    if not use_gotify and not use_ntfy:
-        raise NotifyError(
-            "No notification provider is configured. Configure Gotify "
-            "(gotify.url + gotify.token or TLH_GOTIFY_URL + TLH_GOTIFY_TOKEN) "
-            "or ntfy.sh (ntfy_topic or TLH_NTFY_TOPIC)."
-        )
-
-    sent_providers: list[str] = []
-    if use_gotify:
-        gotify = resolve_gotify_config(config)
-        send_gotify_alert(
-            url=gotify.url,
-            token=gotify.token,
-            title=title,
-            body=body,
-            priority=gotify.priority,
-            dry_run=False,
-            timeout=timeout,
-        )
-        sent_providers.append("gotify")
-
-    if use_ntfy:
-        send_ntfy_alert(
-            server=config.ntfy_server,
-            topic=resolve_ntfy_topic(config),
-            title=title,
-            body=body,
-            dry_run=False,
-            timeout=timeout,
-        )
-        sent_providers.append("ntfy")
-
-    return sent_providers
+    return notifier.send(NotificationMessage(title=title, body=body))

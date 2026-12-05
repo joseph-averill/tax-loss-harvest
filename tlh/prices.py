@@ -5,15 +5,10 @@ from __future__ import annotations
 import math
 import sys
 from collections.abc import Iterable
-from typing import Protocol
 
+from tlh.ports import PriceProvider
 
-class PriceProvider(Protocol):
-    """Protocol for fetching latest closing prices for a set of tickers."""
-
-    def get_latest_closes(self, tickers: Iterable[str]) -> dict[str, float]:
-        """Return a mapping of UPPERCASE ticker -> latest valid closing price."""
-        ...
+__all__ = ["PriceProvider", "YFinancePriceProvider"]
 
 
 class YFinancePriceProvider:
