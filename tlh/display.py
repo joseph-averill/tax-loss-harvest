@@ -19,6 +19,7 @@ _STATUS_STYLES: dict[LotStatus, str] = {
     LotStatus.WASH_BLOCKED: "bold red",
     LotStatus.COOLDOWN: "yellow",
     LotStatus.BELOW_THRESHOLD: "dim",
+    LotStatus.GAIN: "dim green",
     LotStatus.BLOCKER_ONLY: "cyan",
     LotStatus.PRICE_UNAVAILABLE: "magenta",
 }
@@ -89,8 +90,8 @@ def render_lot_report(
         con.print(Panel("No lots configured.", title=title, box=box.ROUNDED))
         return
 
-    def _is_below_threshold_gain(ev: LotEvaluation) -> bool:
-        return (
+    def _is_hidden_non_loss(ev: LotEvaluation) -> bool:
+        return ev.status == LotStatus.GAIN or (
             ev.status == LotStatus.BELOW_THRESHOLD
             and ev.unrealized_pnl is not None
             and ev.unrealized_pnl >= 0.0
@@ -100,7 +101,7 @@ def render_lot_report(
         visible = evaluations
         hidden_gains = 0
     else:
-        visible = [ev for ev in evaluations if not _is_below_threshold_gain(ev)]
+        visible = [ev for ev in evaluations if not _is_hidden_non_loss(ev)]
         hidden_gains = len(evaluations) - len(visible)
 
     if not visible:

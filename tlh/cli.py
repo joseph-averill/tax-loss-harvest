@@ -583,14 +583,14 @@ def build_parser() -> argparse.ArgumentParser:
     p_check.add_argument("--state", help="Path to state.json")
     p_check.add_argument("--dry-run", action="store_true", help="Print alerts without sending or updating state.json")
     p_check.add_argument("--date", help="Override evaluation date (YYYY-MM-DD)")
-    p_check.add_argument("--all", action="store_true", help="Show all lots including BELOW_THRESHOLD gain lots")
+    p_check.add_argument("--all", action="store_true", help="Show all lots including GAIN and break-even lots")
 
     # status
     p_status = subparsers.add_parser("status", help="Show read-only status of all lots and wash-sale windows")
     p_status.add_argument("--config", help="Path to portfolio.json")
     p_status.add_argument("--state", help="Path to state.json")
     p_status.add_argument("--date", help="Override evaluation date (YYYY-MM-DD)")
-    p_status.add_argument("--all", action="store_true", help="Show all lots including BELOW_THRESHOLD gain lots")
+    p_status.add_argument("--all", action="store_true", help="Show all lots including GAIN and break-even lots")
 
     # add-lot
     p_add = subparsers.add_parser("add-lot", help="Add a tax lot (taxable or non-taxable wash-sale blocker)")

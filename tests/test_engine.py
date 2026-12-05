@@ -89,16 +89,29 @@ class TestPnLAndThresholds:
 
     def test_gain_never_triggers_even_with_zero_thresholds(self) -> None:
         lot = TaxLot("lot_01", "taxable", "VXUS", "intl_total", date(2025, 1, 1), 100.0, 60.0)
+        even_lot = TaxLot("lot_02", "taxable", "VTI", "us_total", date(2025, 1, 1), 10.0, 100.0)
         thresholds = Thresholds(min_loss_dollars=0.0, min_loss_percent=0.0, threshold_mode=ThresholdMode.EITHER)
-        cfg = _base_config([lot], thresholds=thresholds)
-        results = evaluate_portfolio(cfg, {"VXUS": 65.0}, State(), date(2026, 11, 30))
-        assert results[0].status == LotStatus.BELOW_THRESHOLD
+        cfg = _base_config([lot, even_lot], thresholds=thresholds)
+        results = evaluate_portfolio(cfg, {"VXUS": 65.0, "VTI": 100.0}, State(), date(2026, 11, 30))
+        assert results[0].status == LotStatus.GAIN
         assert results[0].unrealized_pnl == pytest.approx(500.0)
         assert results[0].loss_dollars == 0.0
+        assert results[0].reason == "Unrealized gain"
+        assert results[1].status == LotStatus.BELOW_THRESHOLD
+        assert results[1].reason == "No unrealized loss"
 
     def test_holding_period_365_vs_366_days(self) -> None:
         assert classify_holding_period(date(2025, 11, 30), date(2026, 11, 30)) == HoldingPeriod.SHORT_TERM
         assert classify_holding_period(date(2025, 11, 29), date(2026, 11, 30)) == HoldingPeriod.LONG_TERM
+
+    def test_holding_period_leap_year_requires_more_than_one_calendar_year(self) -> None:
+        # 2024 is a leap year: 2024-01-15 -> 2025-01-15 is 366 days but exactly 1 year (SHORT_TERM)
+        assert classify_holding_period(date(2024, 1, 15), date(2025, 1, 15)) == HoldingPeriod.SHORT_TERM
+        assert classify_holding_period(date(2024, 1, 15), date(2025, 1, 16)) == HoldingPeriod.LONG_TERM
+
+        # Purchased on Feb 29: 1-year anniversary is Feb 28 of next year; LONG_TERM starts Mar 1
+        assert classify_holding_period(date(2024, 2, 29), date(2025, 2, 28)) == HoldingPeriod.SHORT_TERM
+        assert classify_holding_period(date(2024, 2, 29), date(2025, 3, 1)) == HoldingPeriod.LONG_TERM
 
     def test_missing_price_marks_unavailable_without_affecting_other_lots(self) -> None:
         lot1 = TaxLot("lot_01", "taxable", "VXUS", "intl_total", date(2025, 1, 1), 100.0, 100.0)
@@ -220,7 +233,7 @@ class TestWashSaleRules:
         cfg = _base_config([gain_lot], activity_log=activity)
         results = evaluate_portfolio(cfg, {"VXUS": 95.0}, State(), date(2026, 11, 30))
 
-        assert results[0].status == LotStatus.BELOW_THRESHOLD
+        assert results[0].status == LotStatus.GAIN
         assert results[0].meets_threshold is False
         assert results[0].safe_on_date is None
 
@@ -321,6 +334,28 @@ class TestCooldownAndState:
         ev7 = evaluate_portfolio(cfg, {"VXUS": 94.0}, state, date(2026, 11, 8))
         assert ev7[0].status == LotStatus.ALERTABLE
 
+    def test_zero_re_alert_additional_drop_percent_disables_deepened_drop_bypass(self) -> None:
+        lot = TaxLot("lot_01", "taxable", "VXUS", "intl_total", date(2025, 1, 1), 100.0, 100.0)
+        cfg = _base_config(
+            [lot],
+            thresholds=Thresholds(re_alert_additional_drop_percent=0.0, alert_cooldown_days=7),
+        )
+
+        # Day 0: alerts at -6%
+        ev0 = evaluate_portfolio(cfg, {"VXUS": 94.0}, State(), date(2026, 11, 1))
+        assert ev0[0].status == LotStatus.ALERTABLE
+        state = apply_state_updates(State(), ev0, date(2026, 11, 1))
+
+        # Day 1: flat price (-6%) and even steeper drop (-20%) stay in COOLDOWN
+        ev_flat = evaluate_portfolio(cfg, {"VXUS": 94.0}, state, date(2026, 11, 2))
+        assert ev_flat[0].status == LotStatus.COOLDOWN
+        ev_steep = evaluate_portfolio(cfg, {"VXUS": 80.0}, state, date(2026, 11, 2))
+        assert ev_steep[0].status == LotStatus.COOLDOWN
+
+        # Day 7: cooldown elapsed -> ALERTABLE
+        ev7 = evaluate_portfolio(cfg, {"VXUS": 80.0}, state, date(2026, 11, 8))
+        assert ev7[0].status == LotStatus.ALERTABLE
+
     def test_recovery_resets_cooldown_state(self) -> None:
         lot = TaxLot("lot_01", "taxable", "VXUS", "intl_total", date(2025, 1, 1), 100.0, 100.0)
         cfg = _base_config([lot])
@@ -355,6 +390,19 @@ class TestCooldownAndState:
         assert ev_recover[0].status == LotStatus.WASH_BLOCKED
         assert ev_recover[0].meets_threshold is False
         state = apply_state_updates(state, ev_recover, date(2026, 11, 4))
+        assert "lot_01" not in state.alerts
+
+    def test_recovery_into_gain_resets_cooldown_state(self) -> None:
+        lot = TaxLot("lot_01", "taxable", "VXUS", "intl_total", date(2025, 1, 1), 100.0, 100.0)
+        cfg = _base_config([lot])
+        state = State(
+            last_run_date=date(2026, 11, 1),
+            alerts={"lot_01": AlertRecord(date(2026, 11, 1), 6.0, 94.0)},
+        )
+
+        ev_gain = evaluate_portfolio(cfg, {"VXUS": 105.0}, state, date(2026, 11, 3))
+        assert ev_gain[0].status == LotStatus.GAIN
+        state = apply_state_updates(state, ev_gain, date(2026, 11, 3))
         assert "lot_01" not in state.alerts
 
     def test_active_wash_windows_helper(self) -> None:
@@ -510,6 +558,32 @@ class TestAggregateSmallLots:
         # Disabled via thresholds.aggregate_lots=False
         cfg_off = _base_config(lots, thresholds=Thresholds(aggregate_lots=False))
         assert evaluate_aggregates(cfg_off, evals, State(), date(2026, 11, 30)) == []
+
+    def test_aggregate_cooldown_preserved_when_price_temporarily_unavailable(self) -> None:
+        lots = [
+            TaxLot("lot_01", "taxable", "VXUS", "intl_total", date(2026, 8, 1), 40.0, 100.0),
+            TaxLot("lot_02", "taxable", "VXUS", "intl_total", date(2026, 9, 1), 40.0, 100.0),
+        ]
+        cfg = _base_config(lots)
+
+        # Day 0: aggregate alerts and records cooldown in state
+        evals0 = evaluate_portfolio(cfg, {"VXUS": 90.0}, State(), date(2026, 11, 1))
+        aggs0 = evaluate_aggregates(cfg, evals0, State(), date(2026, 11, 1))
+        assert aggs0[0].status == LotStatus.ALERTABLE
+        state = apply_state_updates(State(), evals0, date(2026, 11, 1), aggregates=aggs0)
+        assert aggregate_key("taxable", "VXUS") in state.alerts
+
+        # Day 1: transient price outage -> VXUS price missing -> cooldown must NOT be pruned
+        evals1 = evaluate_portfolio(cfg, {}, state, date(2026, 11, 2))
+        aggs1 = evaluate_aggregates(cfg, evals1, state, date(2026, 11, 2))
+        assert aggs1 == []
+        state = apply_state_updates(state, evals1, date(2026, 11, 2), aggregates=aggs1)
+        assert aggregate_key("taxable", "VXUS") in state.alerts
+
+        # Day 2: price returns -> still suppressed by COOLDOWN
+        evals2 = evaluate_portfolio(cfg, {"VXUS": 90.0}, state, date(2026, 11, 3))
+        aggs2 = evaluate_aggregates(cfg, evals2, state, date(2026, 11, 3))
+        assert aggs2[0].status == LotStatus.COOLDOWN
 
     def test_apply_state_updates_prunes_orphaned_lot_alerts(self) -> None:
         lot = TaxLot("lot_02", "taxable", "VXUS", "intl_total", date(2025, 1, 1), 100.0, 100.0)

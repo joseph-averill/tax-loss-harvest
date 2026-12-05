@@ -664,6 +664,8 @@ def test_status_hides_below_threshold_gains_by_default_and_shows_with_all(
     all_out = capsys.readouterr().out
     assert "lot_01" in all_out
     assert "lot_02" in all_out
+    assert "GAIN" in all_out
+    assert "Unrealized gain" in all_out
     assert "hidden" not in all_out
 
 
@@ -1159,6 +1161,7 @@ def test_wash_blocked_below_threshold_uses_dim_status_style() -> None:
     assert _status_style(LotStatus.WASH_BLOCKED, meets_threshold=True) == "bold red"
     assert _status_style(LotStatus.WASH_BLOCKED, meets_threshold=False) == "dim red"
     assert _status_style(LotStatus.BELOW_THRESHOLD, meets_threshold=False) == "dim"
+    assert _status_style(LotStatus.GAIN, meets_threshold=False) == "dim green"
 
     lot = TaxLot("lot_01", "taxable", "VXUS", "intl_total", date(2026, 8, 1), 5.0, 100.0)
     ev_below = LotEvaluation(
