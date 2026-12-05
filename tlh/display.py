@@ -23,6 +23,13 @@ _STATUS_STYLES: dict[LotStatus, str] = {
     LotStatus.PRICE_UNAVAILABLE: "magenta",
 }
 
+
+def _status_style(status: LotStatus, meets_threshold: bool = True) -> str:
+    """Return the Rich style for a status badge, dimming below-threshold wash blocks."""
+    if status == LotStatus.WASH_BLOCKED and not meets_threshold:
+        return "dim red"
+    return _STATUS_STYLES.get(status, "")
+
 _WIDE_THRESHOLD = 115
 
 
@@ -132,7 +139,7 @@ def render_lot_report(
         for ev in visible:
             lot = ev.lot
             price_str = f"${ev.current_price:,.2f}" if ev.current_price is not None else "n/a"
-            status_text = Text(ev.status.value, style=_STATUS_STYLES.get(ev.status, ""))
+            status_text = Text(ev.status.value, style=_status_style(ev.status, ev.meets_threshold))
             table.add_row(
                 lot.id,
                 lot.account,
@@ -171,7 +178,7 @@ def render_lot_report(
             price_str = f"${ev.current_price:,.2f}" if ev.current_price is not None else "n/a"
             pos_cell = f"{lot.shares:g} sh\n${lot.cost_basis_per_share:,.2f}→{price_str}"
 
-            status_text = Text(ev.status.value, style=_STATUS_STYLES.get(ev.status, ""))
+            status_text = Text(ev.status.value, style=_status_style(ev.status, ev.meets_threshold))
             table.add_row(
                 lot_cell,
                 pos_cell,
@@ -184,6 +191,7 @@ def render_lot_report(
 
     alertable = [ev for ev in evaluations if ev.status == LotStatus.ALERTABLE]
     blocked = [ev for ev in evaluations if ev.status == LotStatus.WASH_BLOCKED]
+    actionable_blocked = [ev for ev in blocked if ev.meets_threshold]
     cooldown = [ev for ev in evaluations if ev.status == LotStatus.COOLDOWN]
 
     summary = Text()
@@ -193,7 +201,8 @@ def render_lot_report(
         total_loss = sum(ev.loss_dollars for ev in alertable)
         summary.append(f" (-${total_loss:,.2f})", style="bold red")
     summary.append("  |  ", style="dim")
-    summary.append(f"{len(blocked)} wash-blocked", style="bold red" if blocked else "dim")
+    blocked_style = "bold red" if actionable_blocked else ("dim red" if blocked else "dim")
+    summary.append(f"{len(blocked)} wash-blocked", style=blocked_style)
     summary.append("  |  ", style="dim")
     summary.append(f"{len(cooldown)} cooldown", style="yellow" if cooldown else "dim")
     if hidden_gains > 0:
@@ -236,12 +245,13 @@ def render_aggregate_report(
     for agg in aggregates:
         loss_style = "bold red" if agg.status == LotStatus.ALERTABLE else "red"
         loss_text = Text(f"-${agg.loss_dollars:,.2f} (-{agg.loss_percent:.1f}%)", style=loss_style)
-        status_text = Text(agg.status.value, style=_STATUS_STYLES.get(agg.status, ""))
+        status_text = Text(agg.status.value, style=_status_style(agg.status, agg.meets_threshold))
 
         if agg.status == LotStatus.ALERTABLE:
+            lot_noun = "lot" if len(agg.lots) == 1 else "lots"
             detail = (
                 f"Buy {agg.recommended_partner} "
-                f"(sell {len(agg.lots)} lots: {_format_lot_ids_preview(agg)}; "
+                f"(sell {len(agg.lots)} {lot_noun}: {_format_lot_ids_preview(agg)}; "
                 f"avoid {agg.ticker} until {agg.quiet_period_end_date})"
             )
         elif agg.status == LotStatus.COOLDOWN:
@@ -264,7 +274,7 @@ def render_aggregate_report(
     con.print(
         Panel(
             table,
-            title="Aggregated Small-Lot Losing Bundles (Account + Ticker)",
+            title="Aggregated Losing Positions (Account + Ticker)",
             title_align="left",
             border_style=border,
             box=box.ROUNDED,

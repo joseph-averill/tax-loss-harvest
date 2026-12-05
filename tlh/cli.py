@@ -26,6 +26,7 @@ from tlh.engine import (
     get_active_wash_sale_warnings,
     get_active_wash_windows,
     resolve_identical_set,
+    summarize_losing_positions,
 )
 from tlh.importers import (
     BrokerFormat,
@@ -103,8 +104,9 @@ def _cmd_check_or_status(
 
     evaluations = evaluate_portfolio(config, prices, state, as_of_date)
     aggregates = evaluate_aggregates(config, evaluations, state, as_of_date)
+    position_summaries = summarize_losing_positions(config, evaluations, aggregates, as_of_date)
     render_lot_report(evaluations, as_of_date, show_all=args.all, console=con)
-    render_aggregate_report(aggregates, console=con)
+    render_aggregate_report(position_summaries, console=con)
 
     if is_status_only:
         windows = get_active_wash_windows(config, as_of_date)

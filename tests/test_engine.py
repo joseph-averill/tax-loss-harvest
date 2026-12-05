@@ -16,6 +16,7 @@ from tlh.engine import (
     filter_due_wash_sale_warnings,
     get_active_wash_sale_warnings,
     get_active_wash_windows,
+    summarize_losing_positions,
 )
 from tlh.models import (
     ActivityEntry,
@@ -176,6 +177,53 @@ class TestWashSaleRules:
         assert results[0].status == LotStatus.ALERTABLE
         assert results[0].recommended_partner == "IXUS"
 
+    def test_below_threshold_losing_lot_still_reports_wash_blocked(self) -> None:
+        # Small losing lot: -$20 (-4%), below both $500 and 5%
+        lot = TaxLot("lot_01", "taxable", "VXUS", "intl_total", date(2026, 8, 1), 5.0, 100.0)
+        activity = [
+            ActivityEntry(ActivityType.BUY_OR_DRIP, "intl_total", "VTIAX", "ira", date(2026, 11, 15))
+        ]
+        cfg = _base_config([lot], activity_log=activity)
+        results = evaluate_portfolio(cfg, {"VXUS": 96.0}, State(), date(2026, 11, 30))
+
+        ev = results[0]
+        assert ev.status == LotStatus.WASH_BLOCKED
+        assert ev.meets_threshold is False
+        assert ev.safe_on_date == date(2026, 12, 16)
+        assert "VTIAX" in ev.reason
+        assert "below threshold" in ev.reason.lower()
+
+        # Does NOT spam standalone wash-sale push notifications when below threshold
+        warnings = get_active_wash_sale_warnings(cfg, results, date(2026, 11, 30))
+        assert warnings == []
+
+    def test_below_threshold_losing_lot_reports_partner_wash_block(self) -> None:
+        lot = TaxLot("lot_01", "taxable", "VXUS", "intl_total", date(2026, 8, 1), 5.0, 100.0)
+        activity = [
+            ActivityEntry(ActivityType.LOSS_SALE, "intl_total", "IXUS", "taxable", date(2026, 11, 15)),
+            ActivityEntry(ActivityType.LOSS_SALE, "intl_total", "VEU", "taxable", date(2026, 11, 10)),
+        ]
+        cfg = _base_config([lot], activity_log=activity)
+        results = evaluate_portfolio(cfg, {"VXUS": 96.0}, State(), date(2026, 11, 30))
+
+        ev = results[0]
+        assert ev.status == LotStatus.WASH_BLOCKED
+        assert ev.meets_threshold is False
+        assert ev.safe_on_date == date(2026, 12, 11)
+        assert "below threshold" in ev.reason.lower()
+
+    def test_gain_lot_is_never_wash_blocked_even_with_recent_buy(self) -> None:
+        gain_lot = TaxLot("lot_01", "taxable", "VXUS", "intl_total", date(2025, 1, 1), 50.0, 80.0)
+        activity = [
+            ActivityEntry(ActivityType.BUY_OR_DRIP, "intl_total", "VTIAX", "ira", date(2026, 11, 20))
+        ]
+        cfg = _base_config([gain_lot], activity_log=activity)
+        results = evaluate_portfolio(cfg, {"VXUS": 95.0}, State(), date(2026, 11, 30))
+
+        assert results[0].status == LotStatus.BELOW_THRESHOLD
+        assert results[0].meets_threshold is False
+        assert results[0].safe_on_date is None
+
 
 class TestPartnerSelection:
     def test_skips_partner_sold_at_loss_within_30_days(self) -> None:
@@ -290,6 +338,24 @@ class TestCooldownAndState:
         # Drops back to -6% on Day 4 -> alerts immediately!
         ev_redrop = evaluate_portfolio(cfg, {"VXUS": 94.0}, state, date(2026, 11, 5))
         assert ev_redrop[0].status == LotStatus.ALERTABLE
+
+    def test_recovery_resets_cooldown_even_when_wash_blocked(self) -> None:
+        lot = TaxLot("lot_01", "taxable", "VXUS", "intl_total", date(2025, 1, 1), 100.0, 100.0)
+        activity = [
+            ActivityEntry(ActivityType.BUY_OR_DRIP, "intl_total", "VTIAX", "ira", date(2026, 11, 2))
+        ]
+        cfg = _base_config([lot], activity_log=activity)
+        state = State(
+            last_run_date=date(2026, 11, 1),
+            alerts={"lot_01": AlertRecord(date(2026, 11, 1), 6.0, 94.0)},
+        )
+
+        # Recovers to -2% on Day 3 (below threshold AND wash-blocked) -> clears cooldown record
+        ev_recover = evaluate_portfolio(cfg, {"VXUS": 98.0}, state, date(2026, 11, 4))
+        assert ev_recover[0].status == LotStatus.WASH_BLOCKED
+        assert ev_recover[0].meets_threshold is False
+        state = apply_state_updates(state, ev_recover, date(2026, 11, 4))
+        assert "lot_01" not in state.alerts
 
     def test_active_wash_windows_helper(self) -> None:
         lot = TaxLot("lot_01", "ira", "VTIAX", "intl_total", date(2026, 11, 20), 10.0, 35.0)
@@ -474,3 +540,88 @@ class TestAggregateSmallLots:
         assert [lot.id for lot in aggs[0].lots] == ["lot_loss_1", "lot_loss_2"]
         assert aggs[0].total_shares == pytest.approx(60.0)
         assert aggs[0].loss_dollars == pytest.approx(600.0)
+
+    def test_below_threshold_aggregate_reports_wash_blocked_without_push_warning(self) -> None:
+        # Two small VXUS lots totaling -$60 (-3%), below both $500 and 5%, plus recent IRA VTIAX buy
+        lots = [
+            TaxLot("lot_01", "taxable", "VXUS", "intl_total", date(2026, 8, 1), 10.0, 100.0),
+            TaxLot("lot_02", "taxable", "VXUS", "intl_total", date(2026, 9, 1), 10.0, 100.0),
+        ]
+        activity = [
+            ActivityEntry(ActivityType.BUY_OR_DRIP, "intl_total", "VTIAX", "ira", date(2026, 11, 15))
+        ]
+        cfg = _base_config(lots, activity_log=activity)
+        evals = evaluate_portfolio(cfg, {"VXUS": 97.0}, State(), date(2026, 11, 30))
+        assert all(ev.status == LotStatus.WASH_BLOCKED and not ev.meets_threshold for ev in evals)
+
+        aggs = evaluate_aggregates(cfg, evals, State(), date(2026, 11, 30))
+        assert len(aggs) == 1
+        agg = aggs[0]
+        assert agg.status == LotStatus.WASH_BLOCKED
+        assert agg.meets_threshold is False
+        assert agg.safe_on_date == date(2026, 12, 16)
+        assert "VTIAX" in agg.reason
+        assert "below threshold" in agg.reason.lower()
+
+        # No push notification warnings since neither individual lots nor bundle meet threshold
+        warnings = get_active_wash_sale_warnings(cfg, evals, date(2026, 11, 30), aggregates=aggs)
+        assert warnings == []
+
+    def test_summarize_losing_positions_includes_single_lot_tickers_without_double_alerting(self) -> None:
+        # 2 small VXUS lots + 1 small IXUS lot (wash-blocked) + 1 large ALERTABLE VTI lot + 1 gain lot
+        lots = [
+            TaxLot("lot_vx1", "taxable", "VXUS", "intl_total", date(2026, 8, 1), 10.0, 100.0),
+            TaxLot("lot_vx2", "taxable", "VXUS", "intl_total", date(2026, 9, 1), 10.0, 100.0),
+            TaxLot("lot_ix1", "taxable", "IXUS", "intl_total", date(2026, 12, 4), 12.0, 90.29),
+            TaxLot("lot_vti", "taxable", "VTI", "us_total", date(2025, 1, 1), 100.0, 100.0),
+            TaxLot("lot_gain", "taxable", "ITOT", "us_total", date(2025, 1, 1), 50.0, 80.0),
+        ]
+        activity = [
+            ActivityEntry(ActivityType.BUY_OR_DRIP, "intl_total", "IXUS", "ira", date(2026, 12, 4)),
+        ]
+        cfg = _base_config(lots, activity_log=activity)
+        prices = {"VXUS": 97.0, "IXUS": 90.14, "VTI": 90.0, "ITOT": 100.0}
+        as_of = date(2026, 12, 5)
+
+        evals = evaluate_portfolio(cfg, prices, State(), as_of)
+        aggs = evaluate_aggregates(cfg, evals, State(), as_of)
+        summaries = summarize_losing_positions(cfg, evals, aggs, as_of)
+
+        # All 3 losing tickers appear in summaries; gain-only ITOT does not
+        assert [s.ticker for s in summaries] == ["IXUS", "VTI", "VXUS"]
+
+        by_ticker = {s.ticker: s for s in summaries}
+        assert len(by_ticker["IXUS"].lots) == 1
+        assert by_ticker["IXUS"].status == LotStatus.WASH_BLOCKED
+        assert by_ticker["IXUS"].safe_on_date == date(2027, 1, 4)
+        assert "below threshold" in by_ticker["IXUS"].reason.lower()
+
+        assert len(by_ticker["VTI"].lots) == 1
+        assert by_ticker["VTI"].status == LotStatus.ALERTABLE
+        assert by_ticker["VTI"].recommended_partner == "ITOT"
+
+        assert len(by_ticker["VXUS"].lots) == 2
+        assert by_ticker["VXUS"].status == LotStatus.BELOW_THRESHOLD
+
+        # Alerting aggregates still only include multi-lot below-threshold bundles (no duplicate VTI/IXUS alerts)
+        assert [a.ticker for a in aggs] == ["VXUS"]
+
+    def test_summarize_losing_positions_rolls_up_mixed_alertable_and_small_lots(self) -> None:
+        # 1 big ALERTABLE VXUS lot (-$600) + 1 small below-threshold VXUS lot (-$60) bought > 30d ago
+        lots = [
+            TaxLot("lot_big", "taxable", "VXUS", "intl_total", date(2025, 1, 1), 100.0, 100.0),
+            TaxLot("lot_small", "taxable", "VXUS", "intl_total", date(2026, 8, 1), 10.0, 100.0),
+        ]
+        cfg = _base_config(lots)
+        as_of = date(2026, 11, 30)
+        evals = evaluate_portfolio(cfg, {"VXUS": 94.0}, State(), as_of)
+        aggs = evaluate_aggregates(cfg, evals, State(), as_of)
+        summaries = summarize_losing_positions(cfg, evals, aggs, as_of)
+
+        assert len(summaries) == 1
+        summary = summaries[0]
+        assert len(summary.lots) == 2
+        assert summary.total_shares == pytest.approx(110.0)
+        assert summary.loss_dollars == pytest.approx(660.0)
+        assert summary.status == LotStatus.ALERTABLE
+        assert summary.recommended_partner == "IXUS"

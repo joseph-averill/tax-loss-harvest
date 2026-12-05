@@ -175,6 +175,7 @@ class LotEvaluation:
     safe_on_date: date | None = None
     cooldown_until_date: date | None = None
     quiet_period_end_date: date | None = None
+    meets_threshold: bool = False
 
 
 @dataclass(frozen=True)
@@ -198,6 +199,7 @@ class AggregateEvaluation:
     safe_on_date: date | None = None
     cooldown_until_date: date | None = None
     quiet_period_end_date: date | None = None
+    meets_threshold: bool = False
 
 
 @dataclass(frozen=True)

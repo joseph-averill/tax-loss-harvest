@@ -1070,3 +1070,133 @@ def test_activity_log_rejects_ticker_outside_configured_group(tmp_path: Path) ->
         )
         == 1
     )
+
+
+def test_check_displays_wash_blocked_below_threshold_without_sending_alert(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    config_path = tmp_path / "portfolio.json"
+    state_path = tmp_path / "state.json"
+    assert run_cli(["init", "--config", str(config_path)]) == 0
+    assert (
+        run_cli(
+            [
+                "add-lot",
+                "--config",
+                str(config_path),
+                "--account",
+                "taxable",
+                "--ticker",
+                "VXUS",
+                "--group",
+                "intl_total",
+                "--date",
+                "2026-08-01",
+                "--shares",
+                "5",
+                "--cost-basis",
+                "100.0",
+            ]
+        )
+        == 0
+    )
+    assert (
+        run_cli(
+            [
+                "log-activity",
+                "--config",
+                str(config_path),
+                "--type",
+                "buy_or_drip",
+                "--group",
+                "intl_total",
+                "--ticker",
+                "VTIAX",
+                "--account",
+                "ira",
+                "--date",
+                "2026-11-15",
+            ]
+        )
+        == 0
+    )
+    capsys.readouterr()
+
+    # Without any notification provider configured, check succeeds without triggering alerts,
+    # while still displaying the lot as WASH_BLOCKED with the below-threshold note.
+    rc = run_cli(
+        [
+            "check",
+            "--config",
+            str(config_path),
+            "--state",
+            str(state_path),
+            "--date",
+            "2026-11-30",
+        ],
+        price_provider=FakePriceProvider({"VXUS": 96.0}),
+    )
+    assert rc == 0
+    out = capsys.readouterr().out
+    assert "WASH_BLOCKED" in out
+    assert "VTIAX" in out
+    assert "below threshold" in out
+    assert "1 wash-blocked" in out
+    assert "No new harvest alerts or wash-sale warnings triggered." in out
+    assert "Aggregated Losing Positions (Account + Ticker)" in out
+    assert "(lot_01)" in out
+
+
+def test_wash_blocked_below_threshold_uses_dim_status_style() -> None:
+    from datetime import date
+
+    from rich.console import Console
+
+    from tlh.display import _status_style, render_aggregate_report, render_lot_report
+    from tlh.models import AggregateEvaluation, LotEvaluation, LotStatus, TaxLot
+
+    assert _status_style(LotStatus.WASH_BLOCKED, meets_threshold=True) == "bold red"
+    assert _status_style(LotStatus.WASH_BLOCKED, meets_threshold=False) == "dim red"
+    assert _status_style(LotStatus.BELOW_THRESHOLD, meets_threshold=False) == "dim"
+
+    lot = TaxLot("lot_01", "taxable", "VXUS", "intl_total", date(2026, 8, 1), 5.0, 100.0)
+    ev_below = LotEvaluation(
+        lot=lot,
+        status=LotStatus.WASH_BLOCKED,
+        current_price=96.0,
+        market_value=480.0,
+        unrealized_pnl=-20.0,
+        loss_dollars=20.0,
+        loss_percent=4.0,
+        reason="Blocked by VTIAX; safe on 2026-12-16; below threshold",
+        safe_on_date=date(2026, 12, 16),
+        meets_threshold=False,
+    )
+    agg_below = AggregateEvaluation(
+        key="agg:taxable:VXUS",
+        account="taxable",
+        ticker="VXUS",
+        group="intl_total",
+        lots=(lot,),
+        status=LotStatus.WASH_BLOCKED,
+        current_price=96.0,
+        total_shares=5.0,
+        total_cost_basis=500.0,
+        total_market_value=480.0,
+        loss_dollars=20.0,
+        loss_percent=4.0,
+        reason="Blocked by VTIAX; safe on 2026-12-16; below threshold",
+        safe_on_date=date(2026, 12, 16),
+        meets_threshold=False,
+    )
+
+    con = Console(force_terminal=True, color_system="truecolor", width=160, record=True)
+    render_lot_report([ev_below], date(2026, 11, 30), console=con)
+    render_aggregate_report([agg_below], console=con)
+    ansi = con.export_text(styles=True)
+    # ANSI dim red (\x1b[2;31m) used rather than bold red (\x1b[1;31m) for below-threshold wash-blocked
+    assert "\x1b[2;31mWASH_BLOCKED" in ansi
+    assert "\x1b[2;31m1 wash-blocked" in ansi
+    assert "\x1b[1;31mWASH_BLOCKED" not in ansi
+    assert "\x1b[1;31m1 wash-blocked" not in ansi

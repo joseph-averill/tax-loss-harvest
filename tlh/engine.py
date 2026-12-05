@@ -234,8 +234,10 @@ def _evaluate_harvest_eligibility(
     state: State,
     as_of_date: date,
     exclude_lot: TaxLot | None = None,
+    meets_threshold: bool = True,
+    below_threshold_reason: str = "Below configured loss threshold",
 ) -> _HarvestDecision:
-    """Run wash-sale, partner selection, and cooldown checks for a threshold-meeting loss."""
+    """Run wash-sale, partner selection, threshold, and cooldown checks for a losing position."""
     group = config.groups[group_name]
     identical_tickers, candidate_partners = resolve_identical_and_partners(ticker, group)
 
@@ -247,9 +249,10 @@ def _evaluate_harvest_eligibility(
         as_of_date=as_of_date,
     )
     if is_blocked:
+        reason = block_reason if meets_threshold else f"{block_reason}; below threshold"
         return _HarvestDecision(
             status=LotStatus.WASH_BLOCKED,
-            reason=block_reason,
+            reason=reason,
             safe_on_date=safe_on,
         )
 
@@ -260,10 +263,17 @@ def _evaluate_harvest_eligibility(
         as_of_date=as_of_date,
     )
     if partner is None:
+        reason = partner_reason if meets_threshold else f"{partner_reason}; below threshold"
         return _HarvestDecision(
             status=LotStatus.WASH_BLOCKED,
-            reason=partner_reason,
+            reason=reason,
             safe_on_date=partner_safe_on,
+        )
+
+    if not meets_threshold:
+        return _HarvestDecision(
+            status=LotStatus.BELOW_THRESHOLD,
+            reason=below_threshold_reason,
         )
 
     should_alert, cooldown_until, cooldown_reason = check_cooldown(
@@ -302,10 +312,12 @@ def evaluate_lot(
     unrealized_pnl: float | None = None
     loss_dollars = 0.0
     loss_percent = 0.0
+    meets_threshold = False
     holding_period = classify_holding_period(lot.purchase_date, as_of_date)
 
     if price is not None:
         market_value, unrealized_pnl, loss_dollars, loss_percent = calculate_pnl(lot, price)
+        meets_threshold = meets_loss_threshold(loss_dollars, loss_percent, config.thresholds)
 
     def _result(decision: _HarvestDecision) -> LotEvaluation:
         return LotEvaluation(
@@ -322,6 +334,7 @@ def evaluate_lot(
             safe_on_date=decision.safe_on_date,
             cooldown_until_date=decision.cooldown_until_date,
             quiet_period_end_date=decision.quiet_period_end_date,
+            meets_threshold=meets_threshold,
         )
 
     if not config.is_taxable_account(lot.account):
@@ -341,7 +354,7 @@ def evaluate_lot(
             )
         )
 
-    if not meets_loss_threshold(loss_dollars, loss_percent, config.thresholds):
+    if loss_dollars <= 0.0:
         return _result(
             _HarvestDecision(
                 status=LotStatus.BELOW_THRESHOLD,
@@ -358,6 +371,7 @@ def evaluate_lot(
         state=state,
         as_of_date=as_of_date,
         exclude_lot=lot,
+        meets_threshold=meets_threshold,
     )
     return _result(decision)
 
@@ -426,13 +440,12 @@ def evaluate_aggregates(
     state: State,
     as_of_date: date,
 ) -> list[AggregateEvaluation]:
-    """Aggregate small `BELOW_THRESHOLD` losing lots per (account, ticker).
+    """Aggregate small below-threshold losing lots per (account, ticker).
 
     Only considers taxable lots that are at an unrealized loss (`loss_dollars > 0`)
     and did not already individually cross thresholds, preventing double-counting.
-    Returns an `AggregateEvaluation` for every (account, ticker) with 2+ such lots
-    whose combined loss meets configured thresholds (or that is below threshold if
-    tracking state recovery).
+    Returns an `AggregateEvaluation` for every (account, ticker) with 2+ such lots,
+    evaluating both wash-sale rules and configured thresholds.
     """
     if not config.thresholds.aggregate_lots:
         return []
@@ -441,7 +454,7 @@ def evaluate_aggregates(
     for ev in evaluations:
         if not config.is_taxable_account(ev.lot.account):
             continue
-        if ev.status != LotStatus.BELOW_THRESHOLD:
+        if ev.meets_threshold:
             continue
         if ev.current_price is None or ev.loss_dollars <= 0.0:
             continue
@@ -461,23 +474,20 @@ def evaluate_aggregates(
         assert current_price is not None
         agg_key = aggregate_key(account, ticker)
         lots_tuple = tuple(ev.lot for ev in selected)
+        agg_meets_threshold = meets_loss_threshold(loss_dollars, loss_percent, config.thresholds)
 
-        if not meets_loss_threshold(loss_dollars, loss_percent, config.thresholds):
-            decision = _HarvestDecision(
-                status=LotStatus.BELOW_THRESHOLD,
-                reason="Combined losing lots below configured threshold",
-            )
-        else:
-            decision = _evaluate_harvest_eligibility(
-                ticker=ticker,
-                group_name=first_lot.group,
-                state_key=agg_key,
-                loss_percent=loss_percent,
-                config=config,
-                state=state,
-                as_of_date=as_of_date,
-                exclude_lot=None,
-            )
+        decision = _evaluate_harvest_eligibility(
+            ticker=ticker,
+            group_name=first_lot.group,
+            state_key=agg_key,
+            loss_percent=loss_percent,
+            config=config,
+            state=state,
+            as_of_date=as_of_date,
+            exclude_lot=None,
+            meets_threshold=agg_meets_threshold,
+            below_threshold_reason="Combined losing lots below configured threshold",
+        )
 
         results.append(
             AggregateEvaluation(
@@ -498,6 +508,170 @@ def evaluate_aggregates(
                 safe_on_date=decision.safe_on_date,
                 cooldown_until_date=decision.cooldown_until_date,
                 quiet_period_end_date=decision.quiet_period_end_date,
+                meets_threshold=agg_meets_threshold,
+            )
+        )
+
+    return results
+
+
+def summarize_losing_positions(
+    config: PortfolioConfig,
+    evaluations: list[LotEvaluation],
+    aggregates: list[AggregateEvaluation],
+    as_of_date: date,
+) -> list[AggregateEvaluation]:
+    """Return a complete per-(account, ticker) rollup of all losing taxable lots.
+
+    Unlike `evaluate_aggregates` (which only produces multi-lot below-threshold bundles for
+    alerting without double-counting individually alertable lots), this includes every
+    (account, ticker) with at least one losing taxable lot so the report table is complete.
+    """
+    agg_by_pair = {(agg.account, agg.ticker): agg for agg in aggregates}
+    grouped: dict[tuple[str, str], list[LotEvaluation]] = {}
+    for ev in evaluations:
+        if not config.is_taxable_account(ev.lot.account):
+            continue
+        if ev.current_price is None or ev.loss_dollars <= 0.0:
+            continue
+        key_tuple = (ev.lot.account, ev.lot.ticker.upper())
+        grouped.setdefault(key_tuple, []).append(ev)
+
+    results: list[AggregateEvaluation] = []
+    for (account, ticker), losing_evals in sorted(grouped.items()):
+        agg_key = aggregate_key(account, ticker)
+
+        if len(losing_evals) == 1:
+            ev = losing_evals[0]
+            assert ev.current_price is not None
+            results.append(
+                AggregateEvaluation(
+                    key=agg_key,
+                    account=account,
+                    ticker=ticker,
+                    group=ev.lot.group,
+                    lots=(ev.lot,),
+                    status=ev.status,
+                    current_price=ev.current_price,
+                    total_shares=ev.lot.shares,
+                    total_cost_basis=ev.lot.cost_basis_total,
+                    total_market_value=ev.market_value or 0.0,
+                    loss_dollars=ev.loss_dollars,
+                    loss_percent=ev.loss_percent,
+                    recommended_partner=ev.recommended_partner,
+                    reason=ev.reason,
+                    safe_on_date=ev.safe_on_date,
+                    cooldown_until_date=ev.cooldown_until_date,
+                    quiet_period_end_date=ev.quiet_period_end_date,
+                    meets_threshold=ev.meets_threshold,
+                )
+            )
+            continue
+
+        if all(not ev.meets_threshold for ev in losing_evals) and (account, ticker) in agg_by_pair:
+            results.append(agg_by_pair[(account, ticker)])
+            continue
+
+        total_shares = sum(ev.lot.shares for ev in losing_evals)
+        total_basis = sum(ev.lot.cost_basis_total for ev in losing_evals)
+        total_mv = sum(ev.market_value or 0.0 for ev in losing_evals)
+        loss_dollars = sum(ev.loss_dollars for ev in losing_evals)
+        loss_percent = (loss_dollars / total_basis) * 100.0 if total_basis > 0 else 0.0
+        first_lot = losing_evals[0].lot
+        current_price = losing_evals[0].current_price
+        assert current_price is not None
+
+        any_meets = any(ev.meets_threshold for ev in losing_evals)
+        combined_meets = any_meets or (
+            config.thresholds.aggregate_lots
+            and meets_loss_threshold(loss_dollars, loss_percent, config.thresholds)
+        )
+
+        group = config.groups[first_lot.group]
+        identical_tickers, candidate_partners = resolve_identical_and_partners(ticker, group)
+        is_blocked, safe_on, block_reason = check_purchase_wash_sale(
+            lot=None,
+            identical_tickers=identical_tickers,
+            all_lots=config.lots,
+            activity_log=config.activity_log,
+            as_of_date=as_of_date,
+        )
+        if is_blocked:
+            reason = block_reason if combined_meets else f"{block_reason}; below threshold"
+            decision = _HarvestDecision(
+                status=LotStatus.WASH_BLOCKED,
+                reason=reason,
+                safe_on_date=safe_on,
+            )
+        else:
+            partner, partner_safe_on, partner_reason = select_safe_partner(
+                candidate_partners=candidate_partners,
+                group=group,
+                activity_log=config.activity_log,
+                as_of_date=as_of_date,
+            )
+            if partner is None:
+                reason = partner_reason if combined_meets else f"{partner_reason}; below threshold"
+                decision = _HarvestDecision(
+                    status=LotStatus.WASH_BLOCKED,
+                    reason=reason,
+                    safe_on_date=partner_safe_on,
+                )
+            elif not combined_meets:
+                decision = _HarvestDecision(
+                    status=LotStatus.BELOW_THRESHOLD,
+                    reason="Combined losing lots below configured threshold",
+                )
+            else:
+                small_agg = agg_by_pair.get((account, ticker))
+                has_alertable = any(ev.status == LotStatus.ALERTABLE for ev in losing_evals) or (
+                    small_agg is not None and small_agg.status == LotStatus.ALERTABLE
+                )
+                if has_alertable:
+                    decision = _HarvestDecision(
+                        status=LotStatus.ALERTABLE,
+                        recommended_partner=partner,
+                        reason="Meets loss threshold and wash-sale checks",
+                        quiet_period_end_date=as_of_date + timedelta(days=WASH_SALE_DAYS + 1),
+                    )
+                else:
+                    cooldown_src = next(
+                        (ev for ev in losing_evals if ev.status == LotStatus.COOLDOWN),
+                        None,
+                    )
+                    if cooldown_src is not None:
+                        decision = _HarvestDecision(
+                            status=LotStatus.COOLDOWN,
+                            recommended_partner=partner,
+                            reason=cooldown_src.reason,
+                            cooldown_until_date=cooldown_src.cooldown_until_date,
+                        )
+                    else:
+                        decision = _HarvestDecision(
+                            status=LotStatus.BELOW_THRESHOLD,
+                            reason="Combined losing lots below configured threshold",
+                        )
+
+        results.append(
+            AggregateEvaluation(
+                key=agg_key,
+                account=account,
+                ticker=ticker,
+                group=first_lot.group,
+                lots=tuple(ev.lot for ev in losing_evals),
+                status=decision.status,
+                current_price=current_price,
+                total_shares=total_shares,
+                total_cost_basis=total_basis,
+                total_market_value=total_mv,
+                loss_dollars=loss_dollars,
+                loss_percent=loss_percent,
+                recommended_partner=decision.recommended_partner,
+                reason=decision.reason,
+                safe_on_date=decision.safe_on_date,
+                cooldown_until_date=decision.cooldown_until_date,
+                quiet_period_end_date=decision.quiet_period_end_date,
+                meets_threshold=combined_meets,
             )
         )
 
@@ -615,7 +789,7 @@ def get_active_wash_sale_warnings(
         )
 
     for ev in evaluations:
-        if ev.status != LotStatus.WASH_BLOCKED or ev.safe_on_date is None:
+        if ev.status != LotStatus.WASH_BLOCKED or ev.safe_on_date is None or not ev.meets_threshold:
             continue
         _add_blocked_warning(
             key=f"wash_blocked:{ev.lot.id}:{ev.safe_on_date.isoformat()}",
@@ -631,7 +805,7 @@ def get_active_wash_sale_warnings(
         )
 
     for agg in aggregates or []:
-        if agg.status != LotStatus.WASH_BLOCKED or agg.safe_on_date is None:
+        if agg.status != LotStatus.WASH_BLOCKED or agg.safe_on_date is None or not agg.meets_threshold:
             continue
         _add_blocked_warning(
             key=f"wash_blocked:{agg.key}:{agg.safe_on_date.isoformat()}",
@@ -691,7 +865,9 @@ def apply_state_updates(
                 last_alert_loss_percent=round(ev.loss_percent, 4),
                 last_alert_price=round(ev.current_price, 4),
             )
-        elif ev.status == LotStatus.BELOW_THRESHOLD:
+        elif ev.status == LotStatus.BELOW_THRESHOLD or (
+            ev.status == LotStatus.WASH_BLOCKED and not ev.meets_threshold
+        ):
             # Recovery reset: allow immediate alert if the lot later drops again.
             next_alerts.pop(ev.lot.id, None)
 
@@ -709,7 +885,9 @@ def apply_state_updates(
                     last_alert_loss_percent=round(agg.loss_percent, 4),
                     last_alert_price=round(agg.current_price, 4),
                 )
-            elif agg.status == LotStatus.BELOW_THRESHOLD:
+            elif agg.status == LotStatus.BELOW_THRESHOLD or (
+                agg.status == LotStatus.WASH_BLOCKED and not agg.meets_threshold
+            ):
                 next_alerts.pop(agg.key, None)
 
     if active_warnings is not None:
